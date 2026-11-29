@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.18.9] - 2026-11-29
+
+### Added
+
+- You can now disable coding agents entirely or allow only selected agents, such as Claude Code and Codex. Disabled agents are not launched to check their models and cannot start new chats. All agents remain allowed by default. Restart Open Terminal after changing these settings; see the [agent setup instructions](README.md#coding-agents-in-chat).
+
+### Fixed
+
+- Fixed stopping a stuck command waiting indefinitely or leaving it running in multi-user Linux setups. Stop now gives the command three seconds to exit before forcing it to stop. If cleanup still cannot finish, it returns a timeout so you can retry, and only reports the command as stopped after it exits. This also applies to Stop in the Sessions menu.
+- Fixed command execution slowing down on busy Linux machines while checking for running web servers and other open ports, especially when several viewers or requests checked at once.
+- File searches no longer return an entire enormous line for a single match. Long matching lines now return up to 2,048 characters around the match and indicate that the line was shortened.
+- Fixed quoted program paths and arguments being altered when running commands on Windows. The assistant is now told that commands use the Windows command prompt and given the full path to Open Terminal's Python, so it can run Python even when the `python` command is unavailable.
+- Fixed coding agents failing to appear or start in affected multi-user Linux setups where Open Terminal runs as root.
+- Fixed opening the model picker launching the Goose desktop app on Linux. Open Terminal now skips that app and looks for the Goose command-line program instead.
+- Fixed the allowed website addresses in the configuration file being ignored at startup. Browser requests now follow that list instead of silently falling back to allowing every website.
+
 ## [0.18.8] - 2026-11-27
 
 ### Changed
