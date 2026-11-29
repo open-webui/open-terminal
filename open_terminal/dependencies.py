@@ -1,7 +1,7 @@
 import hmac
 from typing import Optional
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, HTTPException, Request, WebSocket
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from open_terminal.env import API_KEY, MULTI_USER
@@ -20,6 +20,11 @@ def matches_api_key(token: object) -> bool:
         return isinstance(token, str) and hmac.compare_digest(token.encode("utf-8"), API_KEY.encode("utf-8"))
     except UnicodeEncodeError:
         return False
+
+
+def matches_bearer_api_key(ws: WebSocket) -> bool:
+    scheme, _, token = ws.headers.get("authorization", "").partition(" ")
+    return scheme.lower() == "bearer" and matches_api_key(token)
 
 
 async def verify_api_key(

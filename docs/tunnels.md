@@ -43,7 +43,7 @@ The server defaults to `127.0.0.1` in this mode. An explicit `--host` or configu
 `host` still takes precedence. Use a fixed port between 1 and 65535. Once the
 public health check succeeds, the console prints `Public: https://….trycloudflare.com`.
 Point your client at that URL and configure its existing bearer API key separately.
-Terminal WebSockets retain first-message authentication.
+Terminal WebSockets send the same key in the `Authorization` header.
 
 Press Ctrl+C to stop both the API and tunnel. If tunnel startup fails or the
 connector exits, Open Terminal stops instead of silently continuing locally.

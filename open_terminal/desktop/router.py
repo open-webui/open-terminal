@@ -25,7 +25,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field, model_validator
 
 from open_terminal.desktop.audio import DesktopAudio
-from open_terminal.dependencies import get_filesystem, matches_api_key, verify_api_key
+from open_terminal.dependencies import get_filesystem, matches_bearer_api_key, verify_api_key
 from open_terminal.env import (
     BROWSER_NO_SANDBOX, DESKTOP_ENVIRONMENT, DESKTOP_MODE, MULTI_USER,
     sanitized_environ,
@@ -641,14 +641,13 @@ async def action(
 @router.websocket("/audio")
 @router.websocket("/stream")
 async def stream(ws: WebSocket):
+    if not matches_bearer_api_key(ws):
+        await ws.close(code=4001)
+        return
     await ws.accept()
     try:
         auth = await asyncio.wait_for(ws.receive_json(), 10)
-        if (
-            not isinstance(auth, dict)
-            or auth.get("type") != "auth"
-            or not matches_api_key(auth.get("token"))
-        ):
+        if not isinstance(auth, dict) or auth.get("type") != "auth":
             await ws.close(code=4001)
             return
         desktop = await get_desktop(ws, get_filesystem(ws))

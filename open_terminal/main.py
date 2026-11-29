@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from open_terminal.agents import discovery as agent_discovery, sessions as agent_sessions
 from open_terminal.agents.router import router as agent_router
-from open_terminal.dependencies import get_filesystem, matches_api_key, verify_api_key
+from open_terminal.dependencies import get_filesystem, matches_bearer_api_key, verify_api_key
 from open_terminal.env import API_KEY, BINARY_FILE_MIME_PREFIXES, CORS_ALLOWED_ORIGINS, ENABLE_BROWSER, ENABLE_DESKTOP, ENABLE_NOTEBOOKS, ENABLE_SYSTEM_PROMPT, ENABLE_TERMINAL, EXECUTE_DESCRIPTION, EXECUTE_TIMEOUT, FILE_BROWSER_ROOT, LOG_DIR, MAX_TERMINAL_SESSIONS, MULTI_USER, OPEN_TERMINAL_INFO, PROCESS_LOG_RETENTION, SESSION_CWD_TTL, SYSTEM_PROMPT, TERMINAL_TERM
 from open_terminal.env import sanitized_environ
 from open_terminal.utils.runner import PipeRunner, ProcessRunner, create_runner, read_pty, write_pty, PtyRunner
@@ -749,11 +749,14 @@ async def ws_events(ws: WebSocket):
 
 
 async def _authenticate_websocket(ws: WebSocket):
+    if not matches_bearer_api_key(ws):
+        await ws.close(code=4001, reason="Invalid API key")
+        return
     await ws.accept()
     try:
         payload = await asyncio.wait_for(ws.receive_json(), timeout=10)
-        if not isinstance(payload, dict) or payload.get("type") != "auth" or not matches_api_key(payload.get("token")):
-            await ws.close(code=4001, reason="Invalid API key")
+        if not isinstance(payload, dict) or payload.get("type") != "auth":
+            await ws.close(code=4001, reason="Expected auth message")
             return
     except WebSocketDisconnect:
         return
@@ -2511,13 +2514,13 @@ if ENABLE_TERMINAL:
     async def ws_terminal(ws: WebSocket, session_id: str):
         """Attach to an existing terminal session via WebSocket.
 
-        Authentication is via **first-message auth**: after connecting, the client
-        must send a JSON text frame as its first message::
+        The handshake must carry ``Authorization: Bearer <api_key>``, or the
+        connection is refused. After connecting, the client must send a JSON text
+        frame as its first message::
 
-            {"type": "auth", "token": "<api_key>"}
+            {"type": "auth"}
 
-        The server validates the token and closes the connection if invalid.
-        After authentication, the client sends keystrokes as **binary** frames
+        After that, the client sends keystrokes as **binary** frames
         and receives PTY output as binary frames.
 
         To resize, send a **text** JSON frame::
