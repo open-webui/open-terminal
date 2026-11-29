@@ -2,10 +2,12 @@ import asyncio
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 
 from open_terminal.env import sanitized_environ
 
@@ -20,7 +22,7 @@ except ImportError:
     _PTY_AVAILABLE = False  # Windows
 
 try:
-    from winpty import PtyProcess as WinPtyProcess
+    from winpty import PTY, PtyProcess as WinPtyProcess
 
     _WINPTY_AVAILABLE = True
 except ImportError:
@@ -281,23 +283,27 @@ class PipeRunner(ProcessRunner):
         return self._process.pid
 
 
+def windows_command_shell(env: Mapping[str, str]) -> str:
+    return env.get("COMSPEC", "cmd.exe")
+
+
 class WinPtyRunner(ProcessRunner):
     """Spawn a command under a Windows pseudo-terminal (ConPTY via pywinpty)."""
 
     def __init__(self, command: str, cwd: str | None, env: dict | None):
         spawn_env = sanitized_environ(env)
 
-        # Determine the executable and arguments.
-        # PtyProcess.spawn expects a list: [executable, *args]
-        shell = spawn_env.get("COMSPEC", "cmd.exe")
-        cmd_args = [shell, "/c", command] if command else [shell]
-
-        self._pty = WinPtyProcess.spawn(
-            cmd_args,
-            cwd=cwd,
-            env=spawn_env,
-            dimensions=(24, 80),
-        )
+        shell = windows_command_shell(spawn_env)
+        executable = shutil.which(shell, path=spawn_env.get("PATH"))
+        if executable is None:
+            raise FileNotFoundError(shell)
+        # PtyProcess.spawn applies C argv escaping to quotes inside the cmd.exe script.
+        backend = os.environ.get("PYWINPTY_BACKEND")
+        pty = PTY(80, 24, backend=int(backend) if backend is not None else None)
+        env_block = "\0".join(f"{key}={value}" for key, value in spawn_env.items()) + "\0"
+        cmdline = f' /s /c "{command}"' if command else None
+        pty.spawn(executable, cmdline=cmdline, cwd=cwd or os.getcwd(), env=env_block)
+        self._pty = WinPtyProcess(pty)
 
     async def read_output(self, log_file) -> None:
         loop = asyncio.get_event_loop()

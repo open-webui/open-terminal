@@ -37,7 +37,7 @@ from open_terminal.agents.router import router as agent_router
 from open_terminal.dependencies import get_filesystem, matches_api_key, verify_api_key
 from open_terminal.env import API_KEY, BINARY_FILE_MIME_PREFIXES, CORS_ALLOWED_ORIGINS, ENABLE_BROWSER, ENABLE_DESKTOP, ENABLE_NOTEBOOKS, ENABLE_SYSTEM_PROMPT, ENABLE_TERMINAL, EXECUTE_DESCRIPTION, EXECUTE_TIMEOUT, FILE_BROWSER_ROOT, LOG_DIR, MAX_TERMINAL_SESSIONS, MULTI_USER, OPEN_TERMINAL_INFO, PROCESS_LOG_RETENTION, SESSION_CWD_TTL, SYSTEM_PROMPT, TERMINAL_TERM
 from open_terminal.env import sanitized_environ
-from open_terminal.utils.runner import PipeRunner, ProcessRunner, create_runner, read_pty, write_pty, PtyRunner
+from open_terminal.utils.runner import PipeRunner, ProcessRunner, create_runner, read_pty, write_pty, PtyRunner, windows_command_shell
 from open_terminal.utils.fs import UserFS, FullFileResponse as FileResponse, TemporaryFileResponse, edit_patch, text_file_response, line_range_offsets
 from open_terminal.utils.limits import (CHUNK_SIZE, NormalizeNullQueryMiddleware, run_io, run_worker)
 from open_terminal.utils.file_compare import CompareRequest, run_comparison
@@ -79,12 +79,16 @@ except ImportError:
 
 def get_system_info() -> str:
     """Gather runtime system metadata for the OpenAPI description."""
-    shell = os.environ.get("SHELL", "/bin/sh")
-    user_part = f" as user '{os.getenv('USER', 'unknown')}'" if not MULTI_USER else ""
+    values = _system_prompt_variables()
+    user_part = f" as user '{values['user']}'" if not MULTI_USER else ""
+    shell = values["shell"]
+    python_info = f"Python {values['python_version']} is available."
+    if os.name == "nt":
+        shell += " /c"
+        python_info += f' Use its full path, e.g. `"{sys.executable}" --version`.'
     return (
-        f"This system is running {platform.system()} {platform.release()} ({platform.machine()}) "
-        f"on {socket.gethostname()}{user_part} with {shell}. "
-        f"Python {sys.version.split()[0]} is available."
+        f"This system is running {values['os']} {values['kernel']} ({values['arch']}) "
+        f"on {values['hostname']}{user_part} with {shell}. {python_info}"
     )
 
 
@@ -95,7 +99,7 @@ def _system_prompt_variables() -> dict[str, str]:
         "arch": platform.machine(),
         "hostname": socket.gethostname(),
         "user": "" if MULTI_USER else os.getenv("USER", "unknown"),
-        "shell": os.environ.get("SHELL", "/bin/sh"),
+        "shell": windows_command_shell(os.environ) if os.name == "nt" else os.environ.get("SHELL", "/bin/sh"),
         "python_version": sys.version.split()[0],
         "home": os.path.expanduser("~"),
     }
@@ -116,13 +120,8 @@ def get_system_prompt() -> str:
     if SYSTEM_PROMPT:
         return _expand_system_prompt_template(SYSTEM_PROMPT)
 
-    shell = os.environ.get("SHELL", "/bin/sh")
-    user_part = f" as user '{os.getenv('USER', 'unknown')}'" if not MULTI_USER else ""
-
     prompt = (
-        f"You have access to a computer running {platform.system()} {platform.release()} ({platform.machine()}) "
-        f'on host "{socket.gethostname()}"{user_part} with {shell}. '
-        f"Python {sys.version.split()[0]} is available.\n\n"
+        f"{get_system_info()}\n\n"
         "Use your tools to directly interact with the system \u2014 run commands, read and write files, "
         "and search the filesystem. "
         "Prefer verifying the current state before making changes. "
