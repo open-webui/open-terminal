@@ -8,8 +8,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
 
-from open_terminal.dependencies import get_filesystem, matches_api_key, verify_api_key
-from open_terminal.env import API_KEY
+from open_terminal.dependencies import get_filesystem, matches_bearer_api_key, verify_api_key
 from . import discovery, sessions as runtime
 
 router = APIRouter(prefix="/agents", tags=["agents"])
@@ -115,14 +114,15 @@ async def delete(sid: str, request: Request):
 
 @router.websocket("/sessions/{sid}/connect")
 async def connect(ws: WebSocket, sid: str):
+    if not matches_bearer_api_key(ws):
+        await ws.close(code=4401)
+        return
     await ws.accept()
     session = None
     tasks = []
     try:
         auth = await asyncio.wait_for(ws.receive_json(), 10)
-        if auth.get("type") != "auth" or (
-            API_KEY and not matches_api_key(auth.get("token"))
-        ):
+        if auth.get("type") != "auth":
             await ws.close(code=4401)
             return
         session = owned(ws, sid)
