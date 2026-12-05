@@ -7,6 +7,7 @@ import time
 from fastapi import HTTPException, Request
 
 from open_terminal.dependencies import get_filesystem
+from open_terminal.env import AGENT_DISCOVERY_TIMEOUT
 from . import sessions
 
 catalogs: dict[tuple, tuple[float, dict]] = {}
@@ -46,7 +47,7 @@ async def probe(provider, fs, cwd=None):
                     handle(message)
             raise RuntimeError("Agent exited during discovery")
 
-        async with asyncio.timeout(20):
+        async with asyncio.timeout(AGENT_DISCOVERY_TIMEOUT):
             return await sessions.PROVIDERS[provider].discover(send, response, cwd)
     finally:
         await sessions.stop_process(process)

@@ -25,6 +25,7 @@ enable_browser = true
 enable_desktop = true
 enable_agents = true
 agents = []  # Empty allows all providers. For a subset, use ["claude-code", "codex"].
+agent_discovery_timeout = 20  # seconds each agent CLI gets to list its models
 ```
 
 Browser and desktop support are enabled by default. Set `OPEN_TERMINAL_ENABLE_BROWSER=false`

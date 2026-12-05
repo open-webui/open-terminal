@@ -100,7 +100,9 @@ Install and sign in to the agent CLIs as the user running Open Terminal. In a co
 
 Discovery launches installed agent CLIs to ask for their models. Set `OPEN_TERMINAL_ENABLE_AGENTS=false` to disable coding agents
 or `OPEN_TERMINAL_AGENTS=claude-code,codex` to allow specific providers. Custom ACP agents use IDs such as `acp-kiro`.
-An empty list allows all providers when coding agents are enabled. Restart Open Terminal after changing these settings.
+An empty list allows all providers when coding agents are enabled. Each agent gets 20 seconds to list its models; agents with
+many models, such as Cursor, may need longer. Raise this with `OPEN_TERMINAL_AGENT_DISCOVERY_TIMEOUT=60` or
+`agent_discovery_timeout = 60` in the config file. Restart Open Terminal after changing these settings.
 
 | Agent | Native interface | Executable override |
 | --- | --- | --- |

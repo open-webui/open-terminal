@@ -156,6 +156,17 @@ if isinstance(_agents, str):
     _agents = _agents.split(",")
 AGENTS = {name.strip() for name in _agents if name.strip()}
 
+# Seconds to wait for each agent CLI to list its models. Agents that inspect
+# many model configurations (e.g. Cursor) can need longer than the default.
+AGENT_DISCOVERY_TIMEOUT = float(
+    os.environ.get(
+        "OPEN_TERMINAL_AGENT_DISCOVERY_TIMEOUT",
+        config.get("agent_discovery_timeout", 20),
+    )
+)
+if not 0 < AGENT_DISCOVERY_TIMEOUT < float("inf"):
+    raise ValueError("OPEN_TERMINAL_AGENT_DISCOVERY_TIMEOUT must be a positive number of seconds")
+
 ENABLE_BROWSER = os.environ.get(
     "OPEN_TERMINAL_ENABLE_BROWSER",
     str(config.get("enable_browser", True)),
