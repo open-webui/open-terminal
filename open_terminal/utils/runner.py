@@ -2,10 +2,12 @@ import asyncio
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 
 from open_terminal.env import sanitized_environ
 
@@ -20,7 +22,7 @@ except ImportError:
     _PTY_AVAILABLE = False  # Windows
 
 try:
-    from winpty import PtyProcess as WinPtyProcess
+    from winpty import PTY, PtyProcess as WinPtyProcess
 
     _WINPTY_AVAILABLE = True
 except ImportError:
@@ -78,7 +80,7 @@ class ProcessRunner(ABC):
         """Send *data* to the process's stdin / PTY."""
 
     @abstractmethod
-    def kill(self, force: bool = False) -> None:
+    async def kill(self, force: bool = False) -> None:
         """Terminate (SIGTERM) or kill (SIGKILL) the process."""
 
     @abstractmethod
@@ -99,10 +101,16 @@ class PtyRunner(ProcessRunner):
     """Spawn a command under a pseudo-terminal (Unix)."""
 
     def __init__(self, command: str, cwd: str | None, env: dict | None, run_as_user: str | None = None):
+        self._run_as_user = run_as_user
         if run_as_user:
             # Build the inner command: optionally cd first, then run the command.
             inner = f"cd {shlex.quote(cwd)} && {command}" if cwd else command
-            command = f"sudo -u {shlex.quote(run_as_user)} -- bash -c {shlex.quote(inner)}"
+            # Apply explicit overrides after sudo resets the target user's environment.
+            command = shlex.join([
+                "sudo", "-u", run_as_user, "--", "env", "--",
+                *(f"{key}={value}" for key, value in (env or {}).items()),
+                "bash", "-c", inner,
+            ])
             cwd = None  # Popen runs as parent user — can't chdir into chmod 700 dirs
         master_fd, slave_fd = pty.openpty()
         try:
@@ -162,7 +170,20 @@ class PtyRunner(ProcessRunner):
             except ProcessLookupError:
                 pass
 
-    def kill(self, force: bool = False) -> None:
+    async def kill(self, force: bool = False) -> None:
+        if force and self._run_as_user and os.geteuid() != 0:
+            # sudo cannot forward SIGKILL. Signal the workspace members of the
+            # group as their owner before killing the server-owned wrapper.
+            try:
+                await asyncio.to_thread(
+                    subprocess.run,
+                    ["sudo", "-n", "-u", self._run_as_user, "--", "/bin/kill", "-KILL", "--", f"-{self.pid}"],
+                    stderr=subprocess.DEVNULL, timeout=2,
+                )
+            except subprocess.TimeoutExpired:
+                pass  # Still stop the wrapper; the caller checks for actual exit.
+            if self._process.returncode is not None:
+                return  # The logger already reaped the wrapper while sudo was running.
         self._signal_group(signal.SIGKILL if force else signal.SIGTERM)
 
     async def wait(self) -> int:
@@ -228,7 +249,7 @@ class PipeRunner(ProcessRunner):
     async def drain_input(self) -> None:
         await self._process.stdin.drain()
 
-    def kill(self, force: bool = False) -> None:
+    async def kill(self, force: bool = False) -> None:
         if os.name == "nt":
             if self._process.returncode is None:
                 self._process.kill() if force else self._process.terminate()
@@ -262,23 +283,27 @@ class PipeRunner(ProcessRunner):
         return self._process.pid
 
 
+def windows_command_shell(env: Mapping[str, str]) -> str:
+    return env.get("COMSPEC", "cmd.exe")
+
+
 class WinPtyRunner(ProcessRunner):
     """Spawn a command under a Windows pseudo-terminal (ConPTY via pywinpty)."""
 
     def __init__(self, command: str, cwd: str | None, env: dict | None):
         spawn_env = sanitized_environ(env)
 
-        # Determine the executable and arguments.
-        # PtyProcess.spawn expects a list: [executable, *args]
-        shell = spawn_env.get("COMSPEC", "cmd.exe")
-        cmd_args = [shell, "/c", command] if command else [shell]
-
-        self._pty = WinPtyProcess.spawn(
-            cmd_args,
-            cwd=cwd,
-            env=spawn_env,
-            dimensions=(24, 80),
-        )
+        shell = windows_command_shell(spawn_env)
+        executable = shutil.which(shell, path=spawn_env.get("PATH"))
+        if executable is None:
+            raise FileNotFoundError(shell)
+        # PtyProcess.spawn applies C argv escaping to quotes inside the cmd.exe script.
+        backend = os.environ.get("PYWINPTY_BACKEND")
+        pty = PTY(80, 24, backend=int(backend) if backend is not None else None)
+        env_block = "\0".join(f"{key}={value}" for key, value in spawn_env.items()) + "\0"
+        cmdline = f' /s /c "{command}"' if command else None
+        pty.spawn(executable, cmdline=cmdline, cwd=cwd or os.getcwd(), env=env_block)
+        self._pty = WinPtyProcess(pty)
 
     async def read_output(self, log_file) -> None:
         loop = asyncio.get_event_loop()
@@ -313,11 +338,8 @@ class WinPtyRunner(ProcessRunner):
     def write_input(self, data: bytes) -> None:
         self._pty.write(data.decode(errors="replace"))
 
-    def kill(self, force: bool = False) -> None:
-        if force:
-            self._pty.kill(signal.SIGKILL)
-        else:
-            self._pty.terminate()
+    async def kill(self, force: bool = False) -> None:
+        self._pty.terminate(force=force)
 
     async def wait(self) -> int:
         while self._pty.isalive():

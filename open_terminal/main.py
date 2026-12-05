@@ -21,8 +21,9 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Optional
-from urllib.parse import quote as url_quote
+from datetime import datetime, timezone
+from typing import Literal, Optional
+from urllib.parse import quote as url_quote, unquote
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
@@ -31,20 +32,25 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.formparsers import MultiPartParser, MultiPartException, parse_options_header
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
+from open_terminal.agents import discovery as agent_discovery, sessions as agent_sessions
+from open_terminal.agents.router import router as agent_router
 from open_terminal.dependencies import get_filesystem, matches_api_key, verify_api_key
 from open_terminal.env import API_KEY, BINARY_FILE_MIME_PREFIXES, CORS_ALLOWED_ORIGINS, ENABLE_BROWSER, ENABLE_DESKTOP, ENABLE_NOTEBOOKS, ENABLE_SYSTEM_PROMPT, ENABLE_TERMINAL, EXECUTE_DESCRIPTION, EXECUTE_TIMEOUT, FILE_BROWSER_ROOT, LOG_DIR, MAX_TERMINAL_SESSIONS, MULTI_USER, OPEN_TERMINAL_INFO, PROCESS_LOG_RETENTION, SESSION_CWD_TTL, SYSTEM_PROMPT, TERMINAL_TERM
 from open_terminal.env import sanitized_environ
-from open_terminal.utils.runner import PipeRunner, ProcessRunner, create_runner, read_pty, write_pty, PtyRunner
-from open_terminal.utils.fs import UserFS, FullFileResponse as FileResponse, TemporaryFileResponse, text_file_response, line_range_offsets
+from open_terminal.utils.runner import PipeRunner, ProcessRunner, create_runner, read_pty, write_pty, PtyRunner, windows_command_shell
+from open_terminal.utils.fs import UserFS, FullFileResponse as FileResponse, TemporaryFileResponse, edit_patch, text_file_response, line_range_offsets
 from open_terminal.utils.limits import (CHUNK_SIZE, NormalizeNullQueryMiddleware, run_io, run_worker)
 from open_terminal.utils.file_compare import CompareRequest, run_comparison
 from open_terminal.utils.git import GitRepository
+from open_terminal.utils.system import collect_system_info, foreground_process
 from open_terminal.utils.events import system_events
 from open_terminal.utils.search import search_entries, matching_files, ranked_page
 from open_terminal.utils.skills import join_skill_path, list_skill_resources, parse_skill_frontmatter
+from open_terminal.utils.setup import setup_status, start_directory
 
 MATCH_PAGE_SIZE = 100
 MAX_CONTENT_MATCHES_PER_FILE = 3
+MAX_GREP_LINE_CHARS = 2048
 MAX_CONTENT_SEARCH_FILE_SIZE = 1 * 1024 * 1024
 log = logging.getLogger(__name__)
 
@@ -73,12 +79,16 @@ except ImportError:
 
 def get_system_info() -> str:
     """Gather runtime system metadata for the OpenAPI description."""
-    shell = os.environ.get("SHELL", "/bin/sh")
-    user_part = f" as user '{os.getenv('USER', 'unknown')}'" if not MULTI_USER else ""
+    values = _system_prompt_variables()
+    user_part = f" as user '{values['user']}'" if not MULTI_USER else ""
+    shell = values["shell"]
+    python_info = f"Python {values['python_version']} is available."
+    if os.name == "nt":
+        shell += " /c"
+        python_info += f' Use its full path, e.g. `"{sys.executable}" --version`.'
     return (
-        f"This system is running {platform.system()} {platform.release()} ({platform.machine()}) "
-        f"on {socket.gethostname()}{user_part} with {shell}. "
-        f"Python {sys.version.split()[0]} is available."
+        f"This system is running {values['os']} {values['kernel']} ({values['arch']}) "
+        f"on {values['hostname']}{user_part} with {shell}. {python_info}"
     )
 
 
@@ -89,7 +99,7 @@ def _system_prompt_variables() -> dict[str, str]:
         "arch": platform.machine(),
         "hostname": socket.gethostname(),
         "user": "" if MULTI_USER else os.getenv("USER", "unknown"),
-        "shell": os.environ.get("SHELL", "/bin/sh"),
+        "shell": windows_command_shell(os.environ) if os.name == "nt" else os.environ.get("SHELL", "/bin/sh"),
         "python_version": sys.version.split()[0],
         "home": os.path.expanduser("~"),
     }
@@ -110,13 +120,8 @@ def get_system_prompt() -> str:
     if SYSTEM_PROMPT:
         return _expand_system_prompt_template(SYSTEM_PROMPT)
 
-    shell = os.environ.get("SHELL", "/bin/sh")
-    user_part = f" as user '{os.getenv('USER', 'unknown')}'" if not MULTI_USER else ""
-
     prompt = (
-        f"You have access to a computer running {platform.system()} {platform.release()} ({platform.machine()}) "
-        f'on host "{socket.gethostname()}"{user_part} with {shell}. '
-        f"Python {sys.version.split()[0]} is available.\n\n"
+        f"{get_system_info()}\n\n"
         "Use your tools to directly interact with the system \u2014 run commands, read and write files, "
         "and search the filesystem. "
         "Prefer verifying the current state before making changes. "
@@ -192,9 +197,11 @@ async def lifespan(app):
     finally:
         maintenance.cancel()
         await asyncio.gather(maintenance, return_exceptions=True)
+        await agent_discovery.shutdown()
+        await agent_sessions.shutdown()
         for process in list(_processes.values()):
             if process.finished_at is None:
-                process.runner.kill(force=True)
+                await process.runner.kill(force=True)
         await asyncio.gather(*(p.log_task for p in _processes.values() if p.log_task), return_exceptions=True)
         if ENABLE_TERMINAL:
             for sid in list(_terminal_sessions):
@@ -206,7 +213,7 @@ async def lifespan(app):
             from open_terminal.browser.router import shutdown as shutdown_browsers
             await shutdown_browsers()
         if ENABLE_DESKTOP:
-            from open_terminal.desktop import shutdown as shutdown_desktops
+            from open_terminal.desktop.router import shutdown as shutdown_desktops
             await shutdown_desktops()
         global _port_proxy_client
         if _port_proxy_client is not None:
@@ -217,9 +224,10 @@ async def lifespan(app):
 app = FastAPI(
     lifespan=lifespan,
     title="Open Terminal",
-    description="A remote computer API.",
+    description="A remote machine API.",
     version=_pkg_version("open-terminal"),
 )
+app.include_router(agent_router)
 app.add_middleware(NormalizeNullQueryMiddleware)
 app.add_middleware(
     BrowserCORSMiddleware,
@@ -360,7 +368,9 @@ class BackgroundProcess:
     log_path: Optional[str] = field(default=None, repr=False)
     user_id: str = ""
     session_id: str = ""
+    started_at: float = field(default_factory=time.time, repr=False)
     changed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    kill_requested: bool = False
 
     def notify_output(self):
         changed, self.changed = self.changed, asyncio.Event()
@@ -399,14 +409,14 @@ def _expire_session_cwds():
 
 
 def _get_session_cwd(session_id: str | None, fs: "UserFS") -> str:
-    """Return the tracked cwd for *session_id*, or ``fs.home`` as default."""
+    """Return the tracked cwd for *session_id*, or the start directory as default."""
     _expire_session_cwds()
     key = (fs.home, session_id)
     if session_id and key in _session_cwds:
         cwd, _ = _session_cwds[key]
         _session_cwds[key] = (cwd, time.time())  # refresh TTL
         return cwd
-    return fs.home
+    return start_directory(fs.home)
 
 
 def _set_session_cwd(session_id: str | None, path: str, fs: "UserFS"):
@@ -448,6 +458,7 @@ def _cleanup_log_files(active_paths):
 
 async def _maintenance_loop():
     while True:
+        await agent_sessions.maintain()
         _cleanup_expired()
         _expire_session_cwds()
         if ENABLE_TERMINAL:
@@ -507,10 +518,22 @@ async def get_config():
             "system": ENABLE_SYSTEM_PROMPT,
             "git": shutil.which("git") is not None,
             "events": True,
+            "agents": bool(agent_sessions.PROVIDERS),
             "browser": ENABLE_BROWSER,
             "desktop": ENABLE_DESKTOP and desktop_available(),
         },
     }
+
+
+@app.get("/system/info", dependencies=[Depends(verify_api_key)], include_in_schema=False)
+async def system_info(http_request: Request, fs: UserFS = Depends(get_filesystem)):
+    directory = _get_session_cwd(http_request.headers.get("x-session-id"), fs) or fs.home
+    fs._check_path(os.path.realpath(directory))
+    info = await run_io(collect_system_info, directory, fs.username)
+    setup = await run_io(setup_status, fs.home)
+    if setup:
+        info["setup"] = setup
+    return JSONResponse(info, headers={"Cache-Control": "no-store"})
 
 
 if ENABLE_SYSTEM_PROMPT:
@@ -627,6 +650,10 @@ async def list_skills(
     fs: UserFS = Depends(get_filesystem),
 ):
     roots = [("global", join_skill_path(fs.home, path)) for path in GLOBAL_SKILL_DIRS]
+    if directory := http_request.headers.get("x-workspace-directory"):
+        # Skills of the workspace go first, over those of the same name at home.
+        directory = fs.resolve_path(unquote(directory))
+        roots = [("workspace", join_skill_path(directory, path)) for path in GLOBAL_SKILL_DIRS] + roots
     seen_names: set[str] = set()
     seen_roots: set[str] = set()
     skills: list[SkillSummary] = []
@@ -777,9 +804,9 @@ async def git_worktrees(http_request: Request, root: str = ".", fs: UserFS = Dep
 
 @app.get("/git/pr/{view}", dependencies=[Depends(verify_api_key)], include_in_schema=False)
 async def git_pull_requests(http_request: Request, view: str, root: str = ".", number: int = 0,
-                            state: str = "open", fs: UserFS = Depends(get_filesystem)):
+                            state: str = "open", search: str = "", fs: UserFS = Depends(get_filesystem)):
     cwd = _get_session_cwd(http_request.headers.get("x-session-id"), fs)
-    return await GitRepository(fs, root, cwd).pull_requests(view, number, state)
+    return await GitRepository(fs, root, cwd).pull_requests(view, number, state, search)
 
 
 class PullRequestAction(BaseModel):
@@ -803,6 +830,27 @@ async def git_pull_request_action(http_request: Request, action: str, payload: P
             raise HTTPException(400, "Invalid review event")
         action = {"approve": "approve", "comment": "review-comment", "request_changes": "request-changes"}[payload.event]
     return await GitRepository(fs, payload.root, cwd).pull_request_action(action, method=payload.strategy, **fields)
+
+
+@app.get("/git/issue/{view}", dependencies=[Depends(verify_api_key)], include_in_schema=False)
+async def git_issues(http_request: Request, view: str, root: str = ".", number: int = 0,
+                     state: str = "open", search: str = "", fs: UserFS = Depends(get_filesystem)):
+    cwd = _get_session_cwd(http_request.headers.get("x-session-id"), fs)
+    return await GitRepository(fs, root, cwd).issues(view, number, state, search)
+
+
+class IssueAction(BaseModel):
+    root: str = "."
+    number: int = 0
+    title: str = ""
+    body: str = ""
+    reason: str = "completed"
+
+
+@app.post("/git/issue/{action}", dependencies=[Depends(verify_api_key)], include_in_schema=False)
+async def git_issue_action(http_request: Request, action: str, payload: IssueAction, fs: UserFS = Depends(get_filesystem)):
+    cwd = _get_session_cwd(http_request.headers.get("x-session-id"), fs)
+    return await GitRepository(fs, payload.root, cwd).issue_action(action, **payload.model_dump(exclude={"root"}))
 
 
 class GitActionRequest(BaseModel):
@@ -982,7 +1030,9 @@ async def view_file(
 )
 async def serve_file(path: str, fs: UserFS = Depends(get_filesystem)):
     """Path-based alias for view_file — enables relative URL resolution in iframes."""
-    return await view_file(path=f"/{path}", preview=False, fs=fs)
+    if not path.startswith("/") and not os.path.isabs(path):
+        path = f"/{path}"
+    return await view_file(path=path, preview=False, fs=fs)
 
 
 @app.post(
@@ -999,11 +1049,24 @@ async def write_file(http_request: Request, request: WriteRequest, fs: UserFS = 
     session_id = http_request.headers.get("x-session-id")
     session_cwd = _get_session_cwd(session_id, fs) if session_id else None
     target = fs.resolve_path(request.path, cwd=session_cwd)
+    created = not await fs.exists(target)
+    previous = None
+    if not created:
+        try:
+            previous = await fs.read_text(target)
+        except (OSError, UnicodeDecodeError):
+            pass
     try:
         await fs.write(target, request.content)
     except (OSError, subprocess.CalledProcessError) as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return {"path": target, "size": len(request.content.encode())}
+    result = {"path": target, "size": len(request.content.encode()), "created": created}
+    # A new file's diff is the content itself, which the caller already has.
+    if previous is not None:
+        patch = await run_io(edit_patch, target, previous, request.content)
+        if patch is not None:
+            result["patch"] = patch
+    return result
 
 
 @app.post(
@@ -1089,6 +1152,7 @@ async def replace_file_content(http_request: Request, request: ReplaceRequest, f
         content = await fs.read_text(target)
     except OSError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    original = content
 
     for chunk in request.replacements:
         if chunk.start_line or chunk.end_line:
@@ -1120,14 +1184,18 @@ async def replace_file_content(http_request: Request, request: ReplaceRequest, f
     except OSError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    return {"path": target, "size": len(content.encode())}
+    result = {"path": target, "size": len(content.encode())}
+    patch = await run_io(edit_patch, target, original, content)
+    if patch is not None:
+        result["patch"] = patch
+    return result
 
 
 @app.get(
     "/files/grep",
     operation_id="grep_search",
     summary="Search file contents",
-    description="Search for a text pattern across files in a directory. Returns structured matches with file paths, line numbers, and matching lines. Skips binary files.",
+    description="Search for a text pattern across files in a directory. Returns file paths, line numbers, and up to 2048 characters around each match. Skips binary files.",
     dependencies=[Depends(verify_api_key)],
     responses={
         404: {"description": "Search path not found."},
@@ -1187,15 +1255,17 @@ async def grep_search(
             try:
                 with open(file_path, "r", encoding="utf-8", errors="strict") as f:
                     for line_number, line in enumerate(f, 1):
-                        if pattern.search(line):
+                        if match := pattern.search(line):
                             if match_per_line:
-                                matches.append(
-                                    {
-                                        "file": file_path,
-                                        "line": line_number,
-                                        "content": line.rstrip("\n\r"),
-                                    }
-                                )
+                                content = line.rstrip("\n\r")
+                                entry = {"file": file_path, "line": line_number, "content": content}
+                                if len(content) > MAX_GREP_LINE_CHARS:
+                                    match_length = match.end() - match.start()
+                                    padding = max(0, MAX_GREP_LINE_CHARS - match_length) // 2
+                                    start = max(0, min(match.start() - padding, len(content) - MAX_GREP_LINE_CHARS))
+                                    entry["content"] = content[start:start + MAX_GREP_LINE_CHARS]
+                                    entry["line_truncated"] = True
+                                matches.append(entry)
                                 if len(matches) >= max_results:
                                     truncated = True
                                     return
@@ -1535,11 +1605,19 @@ async def upload_file(
     try:
         fs._check_path(path)
         await fs.mkdir(directory)
-        async with aiofiles.open(path, "wb") as output:
-            while chunk := await file.read(CHUNK_SIZE):
-                size += len(chunk)
-                await output.write(chunk)
-        await fs._chown(path)
+        import tempfile
+        fd, temporary = tempfile.mkstemp(prefix=".open-terminal-upload-", dir=directory)
+        os.close(fd)
+        try:
+            async with aiofiles.open(temporary, "wb") as output:
+                while chunk := await file.read(CHUNK_SIZE):
+                    size += len(chunk)
+                    await output.write(chunk)
+            await fs._chown(temporary)
+            await asyncio.to_thread(os.replace, temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
     except PermissionError as exc:
         raise HTTPException(403, str(exc))
     except OSError as exc:
@@ -1775,9 +1853,22 @@ async def execute(
     fs = get_filesystem(http_request)
     session_id = http_request.headers.get("x-session-id")
     session_cwd = _get_session_cwd(session_id, fs) if session_id else None
-    cwd = fs.resolve_path(request.cwd, cwd=session_cwd) if request.cwd else (session_cwd or fs.home)
+    cwd = (
+        fs.resolve_path(request.cwd, cwd=session_cwd)
+        if request.cwd
+        else (session_cwd or start_directory(fs.home))
+    )
 
-    runner = await create_runner(request.command, cwd, request.env, run_as_user=fs.username)
+    env = request.env
+    if ENABLE_DESKTOP:
+        from open_terminal.desktop.router import desktops
+
+        desktop = desktops.get((http_request.headers.get("x-user-id", ""), fs.home))
+        if desktop is not None and hasattr(desktop, "command_env"):
+            # Lets windows opened by commands appear on the user's running desktop.
+            env = {**desktop.command_env, **(request.env or {})}
+
+    runner = await create_runner(request.command, cwd, env, run_as_user=fs.username)
 
     process_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     log_path = os.path.join(LOG_DIR, "processes", f"{process_id}.jsonl")
@@ -1901,7 +1992,7 @@ async def send_input(process_id: str, body: InputRequest, http_request: Request)
     "/execute/{process_id}",
     operation_id="kill_process",
     summary="Kill a running command",
-    description="Terminate the process. Sends SIGTERM by default for graceful shutdown. Use force=true to send SIGKILL.",
+    description="Stop the command gracefully, then force termination after 3 seconds. Use force=true to skip the grace period.",
     dependencies=[Depends(verify_api_key)],
     responses={
         404: {"description": "Process not found."},
@@ -1913,26 +2004,38 @@ async def kill_process(
     http_request: Request,
     force: bool = Query(False, description="Send SIGKILL instead of SIGTERM."),
 ):
-    background_process = _get_process(process_id, http_request)
-    if background_process.status == "running":
-        background_process.status = "killed"
-        background_process.runner.kill(force=force)
-        # The log task owns draining, reaping and closing the runner.
-        await asyncio.shield(background_process.log_task)
-    background_process.finished_at = time.time()
+    await _kill_process(_get_process(process_id, http_request), force)
     return {"status": "killed"}
+
+
+async def _kill_process(background_process: BackgroundProcess, force: bool = False):
+    task = background_process.log_task
+    for force_kill in ((True,) if force else (False, True)):
+        if background_process.status == "running" and background_process.exit_code is None:
+            was_requested = background_process.kill_requested
+            background_process.kill_requested = True
+            try:
+                await background_process.runner.kill(force=force_kill)
+            except PermissionError as exc:
+                background_process.kill_requested = was_requested
+                raise HTTPException(403, "Permission denied when stopping the command.") from exc
+        # The logger must keep draining and reaping even if this request times out.
+        done, _ = await asyncio.wait([task], timeout=3)
+        if done:
+            return task.result()
+    raise HTTPException(504, "Timed out waiting for the command to stop and finish cleanup.")
 
 
 # ---------------------------------------------------------------------------
 # Port detection & proxy
 # ---------------------------------------------------------------------------
 
-from open_terminal.utils.port import detect_listening_ports, get_descendant_pids, watch_listening_ports
+from open_terminal.utils.port import get_descendant_pids, scan_listening_ports, watch_listening_ports
 
 
 async def _visible_ports(request: Request, all_ports=None) -> list[dict]:
     if all_ports is None:
-        all_ports = await run_io(detect_listening_ports)
+        all_ports = await scan_listening_ports()
 
     try:
         fs = get_filesystem(request)
@@ -2083,7 +2186,8 @@ if ENABLE_TERMINAL:
         if session is None:
             return
 
-        tasks = session.get("io_tasks", ())
+        tasks = [task for task in (*session.get("io_tasks", ()), *(task for viewer in session.get("viewers", ()) for task in viewer["tasks"]))
+                 if task is not asyncio.current_task()]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -2136,7 +2240,7 @@ if ENABLE_TERMINAL:
         for sid in dead:
             await _cleanup_session(sid)
 
-        if len(_terminal_sessions) >= MAX_TERMINAL_SESSIONS:
+        if MAX_TERMINAL_SESSIONS is not None and len(_terminal_sessions) >= MAX_TERMINAL_SESSIONS:
             return JSONResponse(
                 {"error": f"Maximum number of terminal sessions ({MAX_TERMINAL_SESSIONS}) reached"},
                 status_code=429,
@@ -2168,10 +2272,10 @@ if ENABLE_TERMINAL:
                         f"sudo -i -u {fs.username}",
                         "/dev/null",
                     ]
-                    cwd = session_cwd or fs.home
+                    cwd = session_cwd or start_directory(fs.home)
                 else:
                     shell_cmd = [os.environ.get("SHELL", "/bin/sh")]
-                    cwd = session_cwd or os.getcwd()
+                    cwd = session_cwd or start_directory(fs.home)
 
                 spawn_env = sanitized_environ()
                 spawn_env.setdefault("TERM", TERMINAL_TERM)
@@ -2183,6 +2287,8 @@ if ENABLE_TERMINAL:
                     cwd=cwd,
                     env=spawn_env,
                     start_new_session=True,
+                    # after setsid, so the pty becomes the controlling terminal
+                    preexec_fn=lambda: fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0),
                 )
             except Exception:
                 os.close(slave_fd)
@@ -2224,14 +2330,52 @@ if ENABLE_TERMINAL:
             user_id=request.headers.get("x-user-id", ""),
             chat_id=request.headers.get("x-session-id", ""),
             output=bytearray(),
-            connected=False,
+            viewers=[],
+            owner=None,
+            seen=0,
             input_lock=asyncio.Lock(),
+            output_offset=0,
+            output_changed=asyncio.Event(),
+            output_consumed=asyncio.Event(),
+            reader_done=False,
         )
+        session["io_tasks"] = (asyncio.create_task(_read_terminal_output(session)),)
         return {
             "id": session_id,
             "created_at": session["created_at"],
             "pid": session["pid"],
         }
+
+
+    async def _read_terminal_output(session: dict):
+        """Drain the PTY even while no viewer is attached."""
+        try:
+            while True:
+                # Stop the producer before unread output can leave the retained history.
+                # Only the fastest viewer holds it back: one that falls behind skips ahead instead.
+                while ((acks := [v["ack"] for v in session["viewers"] if v["ack"] is not None])
+                       and session["output_offset"] - max(acks) >= 512 * 1024):
+                    session["output_consumed"].clear()
+                    await session["output_consumed"].wait()
+                if session["backend"] == "pty":
+                    data = await read_pty(session["master_fd"])
+                else:
+                    try:
+                        value = await asyncio.to_thread(session["pty_process"].read, 4096)
+                        data = value.encode(errors="replace") if value else b""
+                    except EOFError:
+                        break
+                if not data:
+                    break
+                session["output"].extend(data)
+                session["output_offset"] += len(data)
+                del session["output"][:-1024 * 1024]
+                session["output_changed"].set()
+        except (OSError, EOFError):
+            pass
+        finally:
+            session["reader_done"] = True
+            session["output_changed"].set()
 
 
     def _session_is_alive(session: dict) -> bool:
@@ -2249,16 +2393,36 @@ if ENABLE_TERMINAL:
         )
 
 
-    def _set_terminal_active(session: dict, active: bool):
-        if active and not session.get("active", False):
+    # Sent by the terminal itself, not typed. Modified F3 looks like a cursor report on row 1.
+    _TERMINAL_REPLY = re.compile(
+        rb"(?:\x1b\[(?!1;[2-8]R)[?>=]?[0-9;]+(?:[cnRt]|\$y)|\x1b\[\?[0-9]+u"
+        rb"|\x1b\](?:4;[0-9]+|1[0-9]);rgba?:[^\x07\x1b]*(?:\x07|\x1b\\)"
+        rb"|\x1bP[^\x1b]*\x1b\\)+"
+    )
+    _TERMINAL_FOCUS = re.compile(rb"\x1b\[[IO]")
+
+
+    def _in_workspace(session: dict, request) -> bool:
+        """Whether a model may reach the shell: in its chat, or in the workspace of its chat."""
+        workspace = request.headers.get("x-workspace-id")
+        return _owns_terminal(session, request) or (
+            bool(workspace)
+            and session["chat_id"] == workspace
+            and session["user_id"] == request.headers.get("x-user-id", "")
+        )
+
+
+    def _set_terminal_active(session: dict, viewer: dict, active: bool):
+        if active and not viewer["active"]:
             session["last_active"] = time.monotonic_ns()
-        session["active"] = active
+        viewer["active"] = active
+        session["active"] = any(v["active"] for v in session["viewers"])
 
 
     def _user_terminal(request: Request) -> dict:
         sessions = [
             session for session in reversed(_terminal_sessions.values())
-            if _owns_terminal(session, request) and session["connected"] and _session_is_alive(session)
+            if _in_workspace(session, request) and _session_is_alive(session)
         ]
         if sessions:
             return max(sessions, key=lambda session: (session.get("active", False), session.get("last_active", 0)))
@@ -2369,6 +2533,18 @@ if ENABLE_TERMINAL:
 
         The server replies with the same type and chat_id, or an error. A shell
         already assigned to a different chat cannot be reassigned.
+
+        With ``resume`` and ``flow_control`` set to true in auth, the server
+        confirms ``{"type": "flow_control"}``. Acknowledge consumed output with
+        ``{"type": "ack", "cursor": <output end>}`` to release more data.
+        Several viewers can attach: all receive the output and can type, and the
+        last to type or resize sets the size and answers terminal queries, except
+        queries in output a viewer has already seen. Reads pause when every
+        acknowledging viewer falls behind; one slower than the rest skips to the
+        retained history. Detached shells keep running with bounded history.
+
+        Set ``process_info`` to true in auth to receive foreground process
+        changes as ``{"type": "process", "pid": ..., "name": ...}`` on Unix.
         """
         session = _terminal_sessions.get(session_id)
         if session is None:
@@ -2391,19 +2567,12 @@ if ENABLE_TERMINAL:
             return
 
         backend = session["backend"]
-        if session["connected"]:
-            await ws.close(code=4009, reason="Session already connected")
-            return
-        session["connected"] = True
-        loop = asyncio.get_event_loop()
         stop_event = asyncio.Event()
 
         # --- Platform-specific read/write/resize helpers ---
 
         if backend == "pty":
             master_fd = session["master_fd"]
-            process = session["process"]
-
             def _do_resize(rows: int, cols: int):
                 fcntl.ioctl(
                     master_fd,
@@ -2414,47 +2583,137 @@ if ENABLE_TERMINAL:
         else:  # winpty
             pty_proc = session["pty_process"]
 
-            def _blocking_read():
-                """Read from WinPTY process."""
-                try:
-                    data = pty_proc.read(4096)
-                    return data.encode(errors="replace") if data else b""
-                except EOFError:
-                    return b""
-                except Exception:
-                    return b""
-
             def _do_resize(rows: int, cols: int):
                 pty_proc.setwinsize(rows, cols)
 
         # --- Reader / writer tasks ---
 
+        resume = payload.get("resume") is True
+        cursor = payload.get("cursor", 0) if resume else 0
+        if not isinstance(cursor, int) or isinstance(cursor, bool) or cursor < 0 or cursor > session["output_offset"]:
+            await ws.close(code=4000, reason="Invalid output cursor")
+            return
+
+        flow_control = resume and payload.get("flow_control") is True
+        acknowledged = max(cursor, session["output_offset"] - len(session["output"]))
+        viewer = {"ack": acknowledged if flow_control else None, "active": False, "size": None, "tasks": ()}
+
+        def _take_over():
+            session["owner"] = viewer
+            if viewer["size"] and session.get("size") != viewer["size"]:
+                _do_resize(*viewer["size"])
+                session["size"] = viewer["size"]
+
+        # Queries in output already shown were answered then.
+        seen = session["seen"] if flow_control else 0
+
         async def _pty_reader():
-            """Forward PTY output -> WebSocket."""
+            nonlocal cursor, acknowledged
+            # shortcut: winpty needs separate console foreground detection for Windows.
+            process_info = payload.get("process_info") is True and backend == "pty"
+            # Reset stale titles from retained output before following the live process.
+            replay_end = session["output_offset"]
+            last_process = None
+            last_group = None
+            sampled_at = 0.0
+            if flow_control:
+                await ws.send_json({"type": "flow_control"})
             while not stop_event.is_set():
-                data = await read_pty(master_fd) if backend == "pty" else await loop.run_in_executor(None, _blocking_read)
-                if not data:
-                    break
-                session["output"].extend(data)
-                del session["output"][:-65536]
-                await ws.send_bytes(data)
+                while flow_control and cursor - acknowledged >= 256 * 1024:
+                    session["output_consumed"].clear()
+                    await session["output_consumed"].wait()
+                session["output_changed"].clear()
+                if process_info and cursor >= replay_end:
+                    try:
+                        group = os.tcgetpgrp(master_fd)
+                    except OSError:
+                        group = None
+                    now = time.monotonic()
+                    if group != last_group or now - sampled_at >= 0.5:
+                        current = await asyncio.to_thread(foreground_process, master_fd)
+                        last_group, sampled_at = group, now
+                        if current is not None and current != last_process:
+                            await ws.send_json({"type": "process", **current})
+                            last_process = current
+                oldest = session["output_offset"] - len(session["output"])
+                start = max(cursor, oldest)
+                end = min(session["output_offset"], start + 64 * 1024)
+                if flow_control:
+                    if start > cursor:
+                        # Skipped output will never be acknowledged.
+                        acknowledged = start
+                    end = min(end, acknowledged + 256 * 1024)
+                    if start < seen:
+                        # Keep replayed and new output in separate acknowledgements.
+                        end = min(end, seen)
+                if end > cursor:
+                    data = bytes(session["output"][start - oldest:end - oldest])
+                    truncated = cursor < oldest
+                    cursor = end
+                    if resume:
+                        await ws.send_json({"type": "output", "start": start, "end": end, "truncated": truncated})
+                    await ws.send_bytes(data)
+                    if not flow_control:
+                        session["seen"] = max(session["seen"], end)
+                    continue
+                if session["reader_done"]:
+                    return
+                if process_info:
+                    try:
+                        await asyncio.wait_for(session["output_changed"].wait(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await session["output_changed"].wait()
+
+        input_queue = asyncio.Queue(maxsize=64)
+        input_bytes = 0
+
+        async def _input_writer():
+            nonlocal input_bytes
+            while True:
+                data = await input_queue.get()
+                await _write_terminal(session, data)
+                input_bytes -= len(data)
 
         async def _ws_reader():
+            nonlocal acknowledged, input_bytes
             while True:
                 msg = await ws.receive()
                 if msg["type"] == "websocket.disconnect":
                     break
                 elif "bytes" in msg and msg["bytes"]:
-                    await _write_terminal(session, msg["bytes"])
+                    data = msg["bytes"]
+                    if _TERMINAL_REPLY.fullmatch(data):
+                        if session["owner"] not in (None, viewer) or acknowledged < seen:
+                            continue
+                    elif not _TERMINAL_FOCUS.fullmatch(data):
+                        _take_over()
+                    if input_queue.full() or input_bytes + len(data) > 1024 * 1024:
+                        await ws.close(code=4000, reason="Terminal input backlog exceeded")
+                        return
+                    input_bytes += len(data)
+                    # A blocked paste must not prevent reading output acknowledgements.
+                    input_queue.put_nowait(data)
                 elif "text" in msg and msg["text"]:
                     try:
                         payload = json.loads(msg["text"])
-                        if payload.get("type") == "resize":
+                        if payload.get("type") == "ack" and flow_control:
+                            consumed = payload.get("cursor")
+                            if type(consumed) is not int or not 0 <= consumed <= cursor:
+                                await ws.close(code=4000, reason="Invalid output acknowledgement")
+                                return
+                            acknowledged = max(acknowledged, consumed)
+                            viewer["ack"] = acknowledged
+                            session["seen"] = max(session["seen"], acknowledged)
+                            session["output_consumed"].set()
+                        elif payload.get("type") == "resize":
                             cols = payload.get("cols", 80)
                             rows = payload.get("rows", 24)
-                            _do_resize(rows, cols)
+                            viewer["size"] = (rows, cols)
+                            _take_over()
                         elif payload.get("type") == "activity" and isinstance(payload.get("active"), bool):
-                            _set_terminal_active(session, payload["active"])
+                            _set_terminal_active(session, viewer, payload["active"])
                         elif payload.get("type") == "chat":
                             chat_id = payload.get("chat_id")
                             if not isinstance(chat_id, str) or not 1 <= len(chat_id) <= 128:
@@ -2467,20 +2726,83 @@ if ENABLE_TERMINAL:
                                 await ws.send_json({"type": "chat", "chat_id": chat_id})
                     except (json.JSONDecodeError, KeyError):
                         pass
-        tasks = (asyncio.create_task(_pty_reader()), asyncio.create_task(_ws_reader()))
-        session["io_tasks"] = tasks
+        tasks = (asyncio.create_task(_pty_reader()), asyncio.create_task(_ws_reader()),
+                 asyncio.create_task(_input_writer()))
+        viewer["tasks"] = tasks
+        session["viewers"].append(viewer)
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            pass
         finally:
             stop_event.set()
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await _cleanup_session(session_id)
+            session["viewers"].remove(viewer)
+            if session["owner"] is viewer:
+                session["owner"] = session["viewers"][-1] if session["viewers"] else None
+            session["active"] = any(v["active"] for v in session["viewers"])
+            session["output_consumed"].set()
             try:
+                await asyncio.gather(*tasks, return_exceptions=True)
                 await ws.close()
-            except (WebSocketDisconnect, RuntimeError):
+            except (asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Sessions across chats
+# ---------------------------------------------------------------------------
+# Shells and commands outlive the chat that started them. These list and stop
+# the caller's own, in every chat, for the UI only.
+
+
+@app.get("/sessions", dependencies=[Depends(verify_api_key)], include_in_schema=False)
+async def list_sessions(request: Request):
+    """List the caller's live shells and running commands in every chat."""
+    user_id = request.headers.get("x-user-id", "")
+    sessions = []
+    if ENABLE_TERMINAL:
+        for session_id, session in list(_terminal_sessions.items()):
+            if session["user_id"] == user_id and _session_is_alive(session):
+                # What the shell is running now, as its terminal tab shows it.
+                current = await run_io(foreground_process, session["master_fd"]) if session["backend"] == "pty" else None
+                sessions.append({
+                    "kind": "shell",
+                    "id": session_id,
+                    "chat_id": session["chat_id"],
+                    "command": current["name"] if current else None,
+                    "pid": session["pid"],
+                    "created_at": session["created_at"],
+                })
+    for background_process in _processes.values():
+        if background_process.user_id == user_id and background_process.status == "running":
+            sessions.append({
+                "kind": "command",
+                "id": background_process.id,
+                "chat_id": background_process.session_id,
+                "command": background_process.command,
+                "pid": background_process.runner.pid,
+                "created_at": datetime.fromtimestamp(background_process.started_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            })
+    return sorted(sessions, key=lambda session: session["created_at"], reverse=True)
+
+
+@app.delete("/sessions/{kind}/{session_id}", dependencies=[Depends(verify_api_key)], include_in_schema=False)
+async def stop_session(kind: Literal["shell", "command"], session_id: str, request: Request):
+    """Stop one of the caller's shells or commands, whichever chat it belongs to."""
+    user_id = request.headers.get("x-user-id", "")
+    if kind == "shell":
+        session = _terminal_sessions.get(session_id) if ENABLE_TERMINAL else None
+        if session is None or session["user_id"] != user_id:
+            raise HTTPException(status_code=404, detail="Session not found")
+        await _cleanup_session(session_id)
+    else:
+        background_process = _processes.get(session_id)
+        if background_process is None or background_process.user_id != user_id:
+            raise HTTPException(status_code=404, detail="Session not found")
+        await _kill_process(background_process)
+    return {"status": "stopped"}
 
 
 # ---------------------------------------------------------------------------
@@ -2498,5 +2820,5 @@ if ENABLE_BROWSER:
     app.include_router(browser_router)
 
 if ENABLE_DESKTOP:
-    from open_terminal.desktop import router as desktop_router, available as desktop_available
+    from open_terminal.desktop.router import router as desktop_router, available as desktop_available
     app.include_router(desktop_router, include_in_schema=desktop_available())
