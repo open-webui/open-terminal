@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- You can now change how long Open Terminal waits for a coding agent to list its models with `OPEN_TERMINAL_AGENT_DISCOVERY_TIMEOUT` or `agent_discovery_timeout` in the config file. The default stays at 20 seconds. Agents with many models, such as Cursor, can need longer and previously showed up as unavailable. See the [agent setup instructions](README.md#coding-agents-in-chat).
+
 ## [0.18.9] - 2026-11-29
 
 ### Added
