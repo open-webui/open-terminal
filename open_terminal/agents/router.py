@@ -86,7 +86,7 @@ async def create(
                 await runtime.remove(session)
         if sum(s.owner == owner for s in runtime.sessions.values()) >= 16:
             raise HTTPException(429, "Too many agent sessions")
-        process, cwd = await runtime.spawn(provider, fs, body)
+        process, cwd = await runtime.spawn(provider, fs, body, owner)
         session = runtime.Session(
             uuid4().hex, owner, chat, provider, body, process, cwd
         )

@@ -1,337 +1,233 @@
-"""Opt-in Cloudflare Quick Tunnels and a pinned, verified connector installer."""
+"""A tunnel Open WebUI opens to this machine, so programs here reach Open WebUI at a local address.
+
+Open WebUI connects to ``/tunnel``. This side listens on 127.0.0.1 and sends each local HTTP request back
+over that socket, in the packets Tether uses: a 4-byte header length, a JSON header, then up to one chunk
+of body. Open WebUI answers as the machine's user, so nothing here needs a route to Open WebUI or an
+Open WebUI credential.
+"""
 
 import asyncio
-from collections import deque
-from dataclasses import dataclass
-import hashlib
-import os
-from pathlib import Path, PurePosixPath
-import platform
-import re
-import shutil
-import subprocess
-import sys
-import tarfile
-import tempfile
-import threading
-import time
+import contextlib
+import hmac
+import json
+import struct
+from uuid import uuid4
 
-import click
-import httpx
-import uvicorn
+import h11
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from open_terminal.dependencies import matches_api_key
+from open_terminal.env import API_KEY
 
-CLOUDFLARED_VERSION = "2026.10.3"
-RELEASE_BASE = "https://github.com/cloudflare/cloudflared/releases/download"
-LICENSE_URL = "https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/license/"
-TERMS_URL = "https://www.cloudflare.com/website-terms/"
-MAX_DOWNLOAD = 128 * 1024 * 1024
-DOWNLOAD_TIMEOUT = 120
-STARTUP_TIMEOUT = 30
-TUNNEL_TIMEOUT = 60
-STOP_TIMEOUT = 5
+router = APIRouter()
 
-
-@dataclass(frozen=True)
-class Asset:
-    name: str
-    sha256: str
-    binary_sha256: str
-
-
-# Pin both layers: the macOS release-note checksums describe the inner executable.
-ASSETS = {
-    ("Darwin", "amd64"): Asset(
-        "cloudflared-darwin-amd64.tgz",
-        "81b7b85f2376815c4f59b1aa323887b62e16ce8b67555c2e1577dc23f2a82000",
-        "947e2942d6a59922d80190d23b12f3ade8da16e23e3bd937182a48993b7c00db",
-    ),
-    ("Darwin", "arm64"): Asset(
-        "cloudflared-darwin-arm64.tgz",
-        "1165d14b6f6360a3b8c283d7d1100024d6ec7cd9bc9e32519e96150645f3ec55",
-        "f249139e0541fa589c987397d867cc16c83ab1236d31eb6782f2e4552ee9cf80",
-    ),
-    ("Linux", "amd64"): Asset(
-        "cloudflared-linux-amd64",
-        "053b80b0a23031a038fdbf3c073f59f82b8f1f152aa67971d7383ffafc0dbab0",
-        "053b80b0a23031a038fdbf3c073f59f82b8f1f152aa67971d7383ffafc0dbab0",
-    ),
-    ("Linux", "arm64"): Asset(
-        "cloudflared-linux-arm64",
-        "89297ebfb9e8c99c0dc013a1140601453cf3798d8306c5591651f4a3f5210be8",
-        "89297ebfb9e8c99c0dc013a1140601453cf3798d8306c5591651f4a3f5210be8",
-    ),
-    ("Windows", "amd64"): Asset(
-        "cloudflared-windows-amd64.exe",
-        "76b2805253d0d6ffacb092a7acfbee99e7af6917835c0c5410e23f3ef5052da2",
-        "76b2805253d0d6ffacb092a7acfbee99e7af6917835c0c5410e23f3ef5052da2",
-    ),
+# Tether's packet limits.
+CHUNK = 65536
+# A stream buffers up to Tether's 4 MiB window before its reader waits.
+QUEUE = 4 * 1024 * 1024 // CHUNK
+HOP_BY_HOP = {
+    "authorization",
+    "connection",
+    "host",
+    "keep-alive",
+    "transfer-encoding",
+    "upgrade",
 }
 
-
-def cache_root(system: str) -> Path:
-    if system == "Darwin":
-        return Path.home() / "Library/Caches/open-terminal"
-    if system == "Windows":
-        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local") / "open-terminal/Cache"
-    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "open-terminal"
+tunnels = {}
 
 
-def verified(path: Path, expected: str) -> bool:
-    try:
-        with path.open("rb") as source:
-            return hashlib.file_digest(source, "sha256").hexdigest() == expected
-    except OSError:
-        return False
+def encode(header, data=b""):
+    raw = json.dumps(header, separators=(",", ":")).encode()
+    if len(raw) > 4096 or len(data) > CHUNK:
+        raise ValueError("Tunnel packet too large")
+    return struct.pack("!I", len(raw)) + raw + data
 
 
-async def _https_only(request: httpx.Request):
-    if request.url.scheme != "https":
-        raise ValueError("cloudflared downloads must use HTTPS, including redirects")
+def decode(raw):
+    length = struct.unpack("!I", raw[:4])[0]
+    if length > 4096 or length > len(raw) - 4:
+        raise ValueError("Invalid tunnel header")
+    header = json.loads(raw[4 : 4 + length])
+    if not isinstance(header, dict) or not isinstance(header.get("stream"), str):
+        raise ValueError("Invalid tunnel header")
+    return header, raw[4 + length :]
 
 
-async def _download(url: str, target: Path, expected: str):
-    digest = hashlib.sha256()
-    size = 0
-    async with asyncio.timeout(DOWNLOAD_TIMEOUT):
-        async with httpx.AsyncClient(
-            timeout=30, follow_redirects=True,
-            event_hooks={"request": [_https_only]},
-        ) as client:
-            async with client.stream("GET", url) as response:
-                response.raise_for_status()
-                with target.open("wb") as output:
-                    async for chunk in response.aiter_bytes(64 * 1024):
-                        size += len(chunk)
-                        if size > MAX_DOWNLOAD:
-                            raise ValueError("cloudflared download exceeds 128 MiB")
-                        digest.update(chunk)
-                        output.write(chunk)
-    if digest.hexdigest() != expected:
-        raise ValueError("cloudflared release checksum mismatch; nothing was installed")
-
-
-def install(asset: Asset, destination: Path) -> Path:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    url = f"{RELEASE_BASE}/{CLOUDFLARED_VERSION}/{asset.name}"
-    with tempfile.TemporaryDirectory(prefix=".cloudflared-", dir=destination.parent) as work:
-        downloaded = Path(work) / "download"
-        executable = Path(work) / "executable"
-        asyncio.run(_download(url, downloaded, asset.sha256))
-        if asset.name.endswith(".tgz"):
-            with tarfile.open(downloaded, "r:gz") as archive:
-                found = False
-                for member in archive:
-                    path = PurePosixPath(member.name)
-                    if path.is_absolute() or ".." in path.parts or "\\" in member.name or not member.isfile():
-                        raise ValueError("Unsafe cloudflared archive member")
-                    if path.as_posix() != "cloudflared" or found:
-                        raise ValueError("Unexpected cloudflared archive member")
-                    if member.size > MAX_DOWNLOAD:
-                        raise ValueError("cloudflared executable exceeds 128 MiB")
-                    with archive.extractfile(member) as source, executable.open("wb") as output:
-                        shutil.copyfileobj(source, output, length=64 * 1024)
-                    found = True
-                if not found:
-                    raise ValueError("cloudflared archive contains no executable")
-        else:
-            downloaded.rename(executable)
-        if not verified(executable, asset.binary_sha256):
-            raise ValueError("cloudflared executable checksum mismatch; nothing was installed")
-        executable.chmod(0o700)
-        # Another launch may have finished the same installation while we downloaded.
-        if not verified(destination, asset.binary_sha256) or not os.access(destination, os.X_OK):
-            os.replace(executable, destination)
-    return destination
-
-
-def resolve_binary(yes: bool = False) -> Path:
-    installed = shutil.which("cloudflared")
-    if installed:
-        return Path(installed)
-    system = platform.system()
-    machine = platform.machine().lower()
-    arch = {"x86_64": "amd64", "x64": "amd64", "aarch64": "arm64"}.get(machine, machine)
-    asset = ASSETS.get((system, arch))
-    if asset is None:
-        raise click.ClickException(f"No managed cloudflared build for {system}/{machine}. Install cloudflared on PATH.")
-    destination = cache_root(system) / "cloudflared" / CLOUDFLARED_VERSION / f"{system.lower()}-{arch}" / (
-        "cloudflared.exe" if system == "Windows" else "cloudflared"
-    )
-    if verified(destination, asset.binary_sha256) and os.access(destination, os.X_OK):
-        return destination
-    url = f"{RELEASE_BASE}/{CLOUDFLARED_VERSION}/{asset.name}"
-    if not yes:
-        if not sys.stdin.isatty():
-            raise click.ClickException("cloudflared is not installed or its cache is invalid. Use --cftunnel --yes to authorize a download, or install cloudflared on PATH.")
-        click.echo(f"Download cloudflared {CLOUDFLARED_VERSION} from {url}\nLicense: {LICENSE_URL}\nTerms: {TERMS_URL}")
-        if not click.confirm("Download and install this verified executable?", default=False):
-            raise click.ClickException("cloudflared download declined; server was not started.")
-    click.echo(f"Downloading cloudflared {CLOUDFLARED_VERSION}…")
-    try:
-        return install(asset, destination)
-    except (OSError, ValueError, httpx.HTTPError, tarfile.TarError, TimeoutError) as exc:
-        raise click.ClickException(f"Could not install cloudflared: {exc}") from exc
-
-
-def origin_url(host: str, port: int) -> str:
-    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    return f"http://{host}:{port}"
-
-
-def assigned_url(line: str) -> str | None:
-    for match in re.finditer(r"https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.trycloudflare\.com(?=$|[\s/|])", line):
-        if match[1] != "api":
-            return match[0]
-    return None
-
-
-def child_environment() -> dict[str, str]:
-    return {
-        key: value for key, value in os.environ.items()
-        if not key.upper().startswith(("OPEN_TERMINAL_", "TUNNEL_", "CLOUDFLARED_"))
-        and key.upper() not in {"NO_AUTOUPDATE", "NO_TLS_VERIFY"}
-    }
+async def next_event(connection, reader):
+    while True:
+        event = connection.next_event()
+        if event is not h11.NEED_DATA:
+            return event
+        connection.receive_data(await reader.read(CHUNK))
 
 
 class Tunnel:
-    """One connector process; its reader keeps pipes drained for its entire life."""
-
-    def __init__(self, binary: Path, origin: str, config: Path):
+    def __init__(self, ws, owner, token):
+        self.id = uuid4().hex
+        self.ws, self.owner, self.token = ws, owner, token
         self.url = None
-        self.connected = False
-        self.logs = deque(maxlen=50)
-        # This HTTP API needs no UDP routing; HTTP/2 also works on networks blocking QUIC.
-        try:
-            self.process = subprocess.Popen(
-                [str(binary), "tunnel", "--no-autoupdate", "--config", str(config),
-                 "--url", origin, "--protocol", "http2",
-                 "--loglevel", "info", "--metrics", "127.0.0.1:0"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                env=child_environment(), shell=False,
-                start_new_session=os.name != "nt",
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+        self.streams = {}
+        self.lock = asyncio.Lock()
+
+    def environ(self):
+        return {"OPEN_WEBUI_URL": self.url, "OPEN_WEBUI_TOKEN": self.token}
+
+    async def send(self, stream, kind, data=b"", **fields):
+        async with self.lock:
+            await self.ws.send_bytes(
+                encode({**fields, "type": kind, "stream": stream}, data)
             )
-        except OSError as exc:
-            raise RuntimeError(f"Could not start cloudflared: {exc}. Check executable permissions; update or remove an incompatible installation on PATH.") from exc
-        self.reader = threading.Thread(target=self._read, name="cloudflared-output")
+
+    async def serve(self, reader, writer):
+        """Answer one local HTTP request through Open WebUI, then close the connection."""
+        connection = h11.Connection(h11.SERVER)
+        stream = str(uuid4())
+        queue = self.streams[stream] = asyncio.Queue(QUEUE)
+        replied = False
         try:
-            self.reader.start()
-        except BaseException:
-            self.close()
-            raise
-
-    def _read(self):
-        for raw in iter(lambda: self.process.stdout.readline(8192), b""):
-            line = raw.decode("utf-8", errors="replace").strip()
-            self.logs.append(line)
-            if "Registered tunnel connection" in line:
-                self.connected = True
-            if self.url is None:
-                self.url = assigned_url(line)
-
-    def close(self):
-        if self.process.poll() is None:
-            self.process.terminate()
-        try:
-            self.process.wait(timeout=STOP_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
-        if self.reader.ident is not None:
-            self.reader.join()
-        self.process.stdout.close()
-
-
-class TunnelServer(uvicorn.Server):
-    async def startup(self, sockets=None):
-        await asyncio.wait_for(super().startup(sockets=sockets), timeout=STARTUP_TIMEOUT)
-
-    async def shutdown(self, sockets=None):
-        # Uvicorn re-raises SIGTERM after shutdown, which can bypass outer finally blocks.
-        await asyncio.to_thread(self.stop_tunnel)
-        await super().shutdown(sockets=sockets)
-
-
-def run_server(binary: Path, host: str, port: int, **options):
-    server = TunnelServer(uvicorn.Config("open_terminal.main:app", host=host, port=port, **options))
-    stopped = threading.Event()
-    failure = []
-
-    def stopping():
-        return stopped.is_set() or server.should_exit
-
-    def supervise():
-        tunnel = None
-        try:
-            deadline = time.monotonic() + STARTUP_TIMEOUT
-            while not server.started:
-                if stopping():
-                    return
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("Local server startup timed out")
-                stopped.wait(0.05)
-            if stopping():
+            request = await next_event(connection, reader)
+            if not isinstance(request, h11.Request):
                 return
-            with tempfile.TemporaryDirectory(prefix="open-terminal-tunnel-") as work:
-                config = Path(work) / "config.yml"
-                config.write_text("{}\n", encoding="utf-8")
-                try:
-                    click.echo("Starting public tunnel…")
-                    tunnel = Tunnel(binary, origin_url(host, port), config)
-                    deadline = time.monotonic() + TUNNEL_TIMEOUT
-                    ready = False
-                    last_check = "Waiting for cloudflared to publish its URL."
-                    with httpx.Client(timeout=2, follow_redirects=False, trust_env=False) as client:
-                        while not stopping():
-                            code = tunnel.process.poll()
-                            if code is not None:
-                                raise RuntimeError(f"cloudflared exited with code {code}. Update the executable on PATH if it is incompatible.")
-                            if not ready:
-                                if tunnel.url and not tunnel.connected:
-                                    last_check = "Waiting for cloudflared to register its connection."
-                                if time.monotonic() >= deadline:
-                                    raise RuntimeError(f"Public tunnel did not become ready within {TUNNEL_TIMEOUT} seconds. {last_check}")
-                                # Avoid caching NXDOMAIN while Cloudflare is still provisioning.
-                                if tunnel.url and tunnel.connected:
-                                    try:
-                                        response = client.get(f"{tunnel.url}/health")
-                                        last_check = f"Health check returned HTTP {response.status_code} with an unexpected response."
-                                        ready = response.status_code == 200 and response.json() == {"status": "ok"}
-                                    except (httpx.HTTPError, ValueError) as exc:
-                                        last_check = f"Health check failed: {str(exc)[:1000]}"
-                                    if ready and not stopping():
-                                        click.echo(f"  Public:  {tunnel.url}\n  Auth:    Use your configured Open Terminal API key\n\nTemporary public access is active. Press Ctrl+C to stop.")
-                            stopped.wait(0.1 if ready else 0.25)
-                finally:
-                    if tunnel:
-                        tunnel.close()
-        except Exception as exc:
-            if not stopping():
-                detail = str(exc)
-                if tunnel:
-                    detail += "\n" + "\n".join(tunnel.logs)
-                key = os.environ.get("OPEN_TERMINAL_API_KEY")
-                if key:
-                    detail = detail.replace(key, "[redacted]")
-                failure.append(detail)
-                server.should_exit = True
+            headers = [
+                (name.decode(), value.decode()) for name, value in request.headers
+            ]
+            given = next(
+                (value for name, value in headers if name == "authorization"), ""
+            )
+            if not hmac.compare_digest(given.encode(), f"Bearer {self.token}".encode()):
+                writer.write(
+                    connection.send(
+                        h11.Response(
+                            status_code=401,
+                            headers=[("content-length", "0"), ("connection", "close")],
+                        )
+                    )
+                )
+                writer.write(connection.send(h11.EndOfMessage()))
+                return
+            path, _, query = request.target.decode().partition("?")
+            await self.send(
+                stream,
+                "http-open",
+                method=request.method.decode(),
+                path=path,
+                query=query,
+                headers=[
+                    [name, value] for name, value in headers if name not in HOP_BY_HOP
+                ],
+            )
+            while True:
+                event = await next_event(connection, reader)
+                if isinstance(event, h11.Data):
+                    for offset in range(0, len(event.data), CHUNK):
+                        await self.send(
+                            stream, "data", event.data[offset : offset + CHUNK]
+                        )
+                elif isinstance(event, h11.EndOfMessage):
+                    await self.send(stream, "end")
+                    break
+                else:
+                    return
+            while True:
+                header, data = await queue.get()
+                if header["type"] == "http-response" and not replied:
+                    replied = True
+                    response_headers = [
+                        (name, value)
+                        for name, value in header.get("headers", [])
+                        if name.lower() not in HOP_BY_HOP
+                    ]
+                    writer.write(
+                        connection.send(
+                            h11.Response(
+                                status_code=header["status"],
+                                headers=[*response_headers, ("connection", "close")],
+                            )
+                        )
+                    )
+                elif header["type"] == "data" and replied:
+                    writer.write(connection.send(h11.Data(data=data)))
+                    await writer.drain()
+                elif header["type"] == "end" and replied:
+                    writer.write(connection.send(h11.EndOfMessage()))
+                    return
+                elif not replied:
+                    message = (
+                        header.get("message") or "Open WebUI did not answer"
+                    ).encode()
+                    writer.write(
+                        connection.send(
+                            h11.Response(
+                                status_code=502,
+                                headers=[
+                                    ("content-length", str(len(message))),
+                                    ("connection", "close"),
+                                ],
+                            )
+                        )
+                    )
+                    writer.write(connection.send(h11.Data(data=message)))
+                    writer.write(connection.send(h11.EndOfMessage()))
+                    return
+                else:
+                    # Open WebUI failed mid-reply: dropping the connection tells the client it is incomplete.
+                    return
+        except (ConnectionError, h11.ProtocolError):
+            pass
+        finally:
+            if self.streams.pop(stream, None) is not None:
+                with contextlib.suppress(Exception):
+                    await self.send(stream, "cancel")
+            with contextlib.suppress(Exception):
+                await writer.drain()
+            writer.close()
 
-    supervisor = threading.Thread(target=supervise, name="cloudflared-supervisor")
-    def stop_tunnel():
-        stopped.set()
-        supervisor.join()
-    server.stop_tunnel = stop_tunnel
-    supervisor.start()
+
+@router.websocket("/tunnel")
+async def connect(ws: WebSocket):
+    await ws.accept()
     try:
-        server.run()
-    except TimeoutError as exc:
-        raise click.ClickException("Local server startup timed out") from exc
+        auth = await asyncio.wait_for(ws.receive_json(), 10)
+    except (TimeoutError, ValueError, WebSocketDisconnect):
+        await ws.close(code=4400)
+        return
+    token = auth.get("local_token")
+    if (
+        auth.get("type") != "auth"
+        or (API_KEY and not matches_api_key(auth.get("token")))
+        or not isinstance(token, str)
+        or len(token) < 32
+    ):
+        await ws.close(code=4401)
+        return
+    tunnel = Tunnel(ws, ws.headers.get("x-user-id") or "single", token)
+    server = await asyncio.start_server(tunnel.serve, "127.0.0.1", 0)
+    tunnel.url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    tunnels[tunnel.id] = tunnel
+    try:
+        await ws.send_json({"type": "ready", "id": tunnel.id, "url": tunnel.url})
+        while True:
+            message = await ws.receive()
+            if message["type"] == "websocket.disconnect":
+                break
+            if message.get("bytes") is None:
+                raise ValueError("Unknown tunnel frame")
+            header, data = decode(message["bytes"])
+            queue = tunnel.streams.get(header["stream"])
+            if queue is not None:
+                await queue.put((header, data))
+    except Exception:
+        with contextlib.suppress(Exception):
+            await ws.close(code=4400)
     finally:
-        stop_tunnel()
-    if failure:
-        raise click.ClickException(failure[0])
-    if not server.started:
-        raise click.ClickException("Local server failed to start; tunnel was not opened.")
+        tunnels.pop(tunnel.id, None)
+        server.close()
+        for queue in tunnel.streams.values():
+            # Unread packets no longer matter: the request fails either way.
+            while not queue.empty():
+                queue.get_nowait()
+            queue.put_nowait(
+                ({"type": "error", "message": "Open WebUI disconnected"}, b"")
+            )
+        tunnel.streams.clear()

@@ -1,5 +1,7 @@
 """Claude Code launch and model discovery."""
 
+import json
+
 NAME = "Claude Code"
 BINARY = "claude"
 
@@ -25,6 +27,17 @@ def arguments(options):
             args += ["--fork-session"]
     if options.instructions:
         args += ["--append-system-prompt", options.instructions]
+    if options.mcp_servers:
+        # Claude expands ${VAR}, so the token stays out of arguments other users can list.
+        servers = {
+            server.name: {
+                "type": "http",
+                "url": "${OPEN_WEBUI_URL}" + server.path,
+                "headers": {"Authorization": "Bearer ${OPEN_WEBUI_TOKEN}"},
+            }
+            for server in options.mcp_servers
+        }
+        args += ["--mcp-config", json.dumps({"mcpServers": servers})]
     if options.approval_mode == "auto":
         # Claude's own reviewer approves routine actions; what it escalates still comes through stdio.
         args += ["--permission-mode", "auto"]

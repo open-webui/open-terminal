@@ -149,7 +149,7 @@ def run(
     os.environ["OPEN_TERMINAL_CORS_ALLOWED_ORIGINS"] = cors_allowed_origins
 
     if cftunnel:
-        from open_terminal.tunnel import origin_url, resolve_binary, run_server
+        from open_terminal.cloudflare import origin_url, resolve_binary, run_server
         binary = resolve_binary(yes=yes)
 
     click.echo(BANNER)

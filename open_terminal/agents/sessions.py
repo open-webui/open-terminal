@@ -24,6 +24,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from open_terminal.env import AGENTS, ENABLE_AGENTS, sanitized_environ
+from open_terminal.tunnel import tunnels
 from . import (
     acp,
     codex,
@@ -117,6 +118,12 @@ sessions: dict[str, Session] = {}
 creation_lock = asyncio.Lock()
 
 
+class McpServer(BaseModel):
+    name: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
+    # Served by Open WebUI through the tunnel: all of the chat's connectors, or one.
+    path: str = Field(pattern=r"^/api/v1/mcp(/[^?#/]+)?(\?[^#]*)?$")
+
+
 class Start(BaseModel):
     request_id: str = Field(min_length=1, max_length=128)
     cwd: str | None = None
@@ -129,6 +136,9 @@ class Start(BaseModel):
     instructions: str = ""
     # The caller's tool permission mode; providers with their own auto review map Auto to it.
     approval_mode: Literal["ask", "auto", "full"] | None = None
+    # The caller's tunnel, whose local address the agent gets as OPEN_WEBUI_URL.
+    tunnel: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    mcp_servers: list[McpServer] = []
 
 
 def identity(fs):
@@ -204,12 +214,18 @@ def command(provider, fs, options):
     return [*prefix, executable, *adapter.arguments(options)], env
 
 
-async def spawn(provider, fs, options):
+async def spawn(provider, fs, options, owner=None):
     cwd = fs.resolve_path(options.cwd or fs.home)
     fs._check_path(cwd)
     if not await fs.isdir(cwd):
         raise HTTPException(400, "Agent working directory does not exist")
+    tunnel = tunnels.get(options.tunnel) if options.tunnel else None
+    if tunnel is None or tunnel.owner != owner:
+        # Servers are only reachable through the caller's own tunnel.
+        tunnel, options = None, options.model_copy(update={"mcp_servers": []})
     args, env = command(provider, fs, options)
+    if tunnel:
+        env.update(tunnel.environ())
     try:
         return await asyncio.create_subprocess_exec(
             *args,
