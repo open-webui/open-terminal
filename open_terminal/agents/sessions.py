@@ -225,6 +225,7 @@ async def spawn(provider, fs, options, tunnel_env=None):
     args, env = command(provider, fs, options)
     if tunnel_env:
         env.update(tunnel_env)
+        env["PATH"] = tunnel.scripts_path(env.get("PATH"))
         tunnel.install_skill(fs.home, fs.username)
     try:
         return await asyncio.create_subprocess_exec(

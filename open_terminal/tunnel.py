@@ -12,6 +12,7 @@ import hmac
 import json
 import os
 import struct
+import sysconfig
 from pathlib import Path
 from uuid import uuid4
 
@@ -42,6 +43,18 @@ tunnels = {}
 # keeps the first skill of each name, so it shows once.
 SKILL = Path(__file__).parent / "skills" / "owui"
 SKILL_DIRS = (".agents/skills", ".claude/skills", ".codex/skills")
+
+
+# Where this server's `owui` command is installed. It needn't be on PATH, as in Tether's bundled Python or
+# Open WebUI's managed install, so processes that get the tunnel get it first on PATH.
+SCRIPTS = sysconfig.get_path("scripts")
+
+
+def scripts_path(path):
+    """PATH with this server's scripts first."""
+    return (
+        os.pathsep.join([SCRIPTS, *(path or "").split(os.pathsep)]) if SCRIPTS else path
+    )
 
 
 def environ(owner, headers, tunnel_id=None):

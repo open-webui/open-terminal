@@ -1868,7 +1868,11 @@ async def execute(
     )
     if open_webui_env:
         tunnel.install_skill(fs.home, fs.username)
-        env = {**open_webui_env, **(env or {})}
+        env = {
+            **open_webui_env,
+            "PATH": tunnel.scripts_path(sanitized_environ().get("PATH")),
+            **(env or {}),
+        }
     if ENABLE_DESKTOP:
         from open_terminal.desktop.router import desktops
 
@@ -2296,6 +2300,7 @@ if ENABLE_TERMINAL:
                 if open_webui_env:
                     tunnel.install_skill(fs.home, fs.username)
                     spawn_env.update(open_webui_env)
+                    spawn_env["PATH"] = tunnel.scripts_path(spawn_env.get("PATH"))
                 process = subprocess.Popen(
                     shell_cmd,
                     stdin=slave_fd,
