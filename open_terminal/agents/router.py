@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
 
 from open_terminal.dependencies import get_filesystem, matches_api_key, verify_api_key
 from open_terminal.env import API_KEY
+from open_terminal import tunnel
 from . import discovery, sessions as runtime
 
 router = APIRouter(prefix="/agents", tags=["agents"])
@@ -86,7 +87,9 @@ async def create(
                 await runtime.remove(session)
         if sum(s.owner == owner for s in runtime.sessions.values()) >= 16:
             raise HTTPException(429, "Too many agent sessions")
-        process, cwd = await runtime.spawn(provider, fs, body, owner)
+        process, cwd = await runtime.spawn(
+            provider, fs, body, tunnel.environ(owner, request.headers, body.tunnel)
+        )
         session = runtime.Session(
             uuid4().hex, owner, chat, provider, body, process, cwd
         )

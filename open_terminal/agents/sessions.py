@@ -24,7 +24,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from open_terminal.env import AGENTS, ENABLE_AGENTS, sanitized_environ
-from open_terminal.tunnel import tunnels
+from open_terminal import tunnel
 from . import (
     acp,
     codex,
@@ -214,18 +214,18 @@ def command(provider, fs, options):
     return [*prefix, executable, *adapter.arguments(options)], env
 
 
-async def spawn(provider, fs, options, owner=None):
+async def spawn(provider, fs, options, tunnel_env=None):
     cwd = fs.resolve_path(options.cwd or fs.home)
     fs._check_path(cwd)
     if not await fs.isdir(cwd):
         raise HTTPException(400, "Agent working directory does not exist")
-    tunnel = tunnels.get(options.tunnel) if options.tunnel else None
-    if tunnel is None or tunnel.owner != owner:
+    if not tunnel_env:
         # Servers are only reachable through the caller's own tunnel.
-        tunnel, options = None, options.model_copy(update={"mcp_servers": []})
+        options = options.model_copy(update={"mcp_servers": []})
     args, env = command(provider, fs, options)
-    if tunnel:
-        env.update(tunnel.environ())
+    if tunnel_env:
+        env.update(tunnel_env)
+        tunnel.install_skill(fs.home, fs.username)
     try:
         return await asyncio.create_subprocess_exec(
             *args,

@@ -40,6 +40,7 @@ mcp = ["fastmcp>=4.0.0"]
 
 [project.scripts]
 open-terminal = "open_terminal.cli:main"
+owui = "open_terminal.owui:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -10,7 +10,9 @@ import asyncio
 import contextlib
 import hmac
 import json
+import os
 import struct
+from pathlib import Path
 from uuid import uuid4
 
 import h11
@@ -35,6 +37,58 @@ HOP_BY_HOP = {
 }
 
 tunnels = {}
+
+# The `owui` command's skill, linked where agents look for skills. Open Terminal lists all of these folders and
+# keeps the first skill of each name, so it shows once.
+SKILL = Path(__file__).parent / "skills" / "owui"
+SKILL_DIRS = (".agents/skills", ".claude/skills", ".codex/skills")
+
+
+def environ(owner, headers, tunnel_id=None):
+    """What a process started for this request needs to reach Open WebUI; nothing without the caller's tunnel.
+
+    Any of the owner's tunnels answers as them, so the newest one does, unless the caller names one. An agent
+    does: its turn's tools live in the Open WebUI process that opened that tunnel.
+    """
+    if tunnel_id:
+        tunnel = tunnels.get(tunnel_id)
+    else:
+        tunnel = next((t for t in reversed(tunnels.values()) if t.owner == owner), None)
+    if tunnel is None or tunnel.owner != owner:
+        return {}
+    env = tunnel.environ()
+    for header, name in (
+        ("x-chat-id", "OPEN_WEBUI_CHAT_ID"),
+        ("x-folder-id", "OPEN_WEBUI_FOLDER_ID"),
+    ):
+        if headers.get(header):
+            env[name] = headers[header]
+    return env
+
+
+def install_skill(home, username=None):
+    """Link the `owui` skill into the user's skill folders, leaving any `owui` skill of their own."""
+    account = None
+    if username and hasattr(os, "getuid") and os.getuid() == 0:
+        import pwd
+
+        account = pwd.getpwnam(username)
+    for folder in SKILL_DIRS:
+        link = Path(home) / folder / "owui"
+        if link.exists() or link.is_symlink():
+            continue
+        try:
+            created = [p for p in reversed(link.parents) if not p.exists()]
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(SKILL, target_is_directory=True)
+            if account:
+                # Created as root in another user's home: hand it to them.
+                for path in created:
+                    os.chown(path, account.pw_uid, account.pw_gid)
+                os.lchown(link, account.pw_uid, account.pw_gid)
+        except OSError:
+            # A home this server can't write to, or no symlinks: agents just won't find the skill.
+            pass
 
 
 def encode(header, data=b""):
