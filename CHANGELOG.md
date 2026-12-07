@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.19.0] - 2026-12-07
+
+### Added
+
+- Added the `owui` command so programs on a connected machine can use Open WebUI as the user who started them. Requires Open WebUI 0.14.0 or later and an active connection from it. Coding agents and commands started by Open WebUI receive this access automatically, as do newly opened terminal tabs on single-user Linux and Mac setups. Windows and multi-user terminal tabs are not supported yet.
+- Use `owui files` to list project files, saved-chat attachments, and knowledge-base files, download them to the machine, read their extracted text, or upload files back to Open WebUI. Use `owui knowledge search` to find passages in a project's knowledge bases.
+- Use `owui tools` to list and call Open WebUI tools and connectors you can access. Use `owui skills` to list workspace skills and download their instructions and supporting files. Coding agents also get an `owui` skill explaining how to use these commands.
+- Use `owui tasks` to list and read tasks, change their status, priority, or title, and add progress comments. In a project folder, the task list defaults to that folder.
+- Coding agents can now use Open WebUI's tools and connectors while working on the machine. Claude Code, Codex, and compatible ACP agents receive chat tools directly; all coding agents can call tools through `owui`. Requires Open WebUI 0.14.0 or later. Directly connected tools follow the chat's settings; `owui` can access tools available to your user account.
+
 ## [0.18.9] - 2026-11-29
 
 ### Added
