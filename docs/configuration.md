@@ -330,6 +330,46 @@ externally, mount that storage into the container:
 This can be a Docker volume, Kubernetes persistent volume, NFS/Azure Files
 mount, or FUSE mount such as blobfuse, s3fs, or rclone.
 
+## Git Hosts
+
+The Git panel in Open WebUI works with any remote for cloning, fetching,
+pulling and pushing, because it runs `git` on this machine as the terminal
+user. Private repositories and the Pull requests and Issues sections need a
+signed-in host. Sign-ins belong to the machine, not to a repository: open
+**Git accounts** from the machine's menu, or follow **Sign in to {host}** where
+Clone, a push or the Pull requests section asks for one:
+
+- **GitHub** signs in with GitHub CLI (`gh`), included in the full, agents and
+  cuda images. Enter the one-time code on the page it links to, or paste a
+  token with the `repo`, `read:org` and `gist` scopes. Open Terminal then runs
+  `gh auth setup-git`, so HTTPS pushes use the same account.
+- **GitLab, Gitea and Forgejo** take an access token: on GitLab a personal
+  access token with the `api` scope, on Gitea and Forgejo one from
+  **Settings > Applications** with read and write access to repositories and
+  issues. Open Terminal saves it in git's credential store for that host, so
+  HTTPS pushes use it too. If git has no credential helper configured, Open
+  Terminal sets `credential.helper store`, which keeps the token in
+  `~/.git-credentials` with owner-only permissions.
+
+A sign-in from the terminal works the same way: `gh auth login`, or any git
+credential helper that holds a token for the host.
+
+GitHub.com and GitLab.com are recognized by name. Other hosts are recognized as
+Gitea or Forgejo when they answer `/api/v1/version`, and as GitLab when they
+answer `/api/v4/version` with GitLab's `X-Gitlab-Meta` header. Hosts served
+under a path, such as `https://example.com/git/`, are not recognized. GitHub
+Enterprise hosts are recognized once `gh` is signed in to them.
+
+On GitLab, merging uses the project's merge method, with or without squashing;
+updating a merge request's branch rebases it; and requesting changes isn't
+available, because GitLab's API has no way to do it. Diffs need GitLab's
+`raw_diffs` endpoint.
+
+SSH remotes push with an SSH key, not with these sign-ins. Add the key to the
+host, and add the host to `~/.ssh/known_hosts` once (for example with
+`ssh -T git@gitea.example.com`): Git operations run without prompts, so an
+unknown host fails instead of asking.
+
 ## Office Previews
 
 `GET /files/view?path=...` always returns the original file by default. Clients

@@ -855,6 +855,33 @@ async def git_issue_action(http_request: Request, action: str, payload: IssueAct
     return await GitRepository(fs, payload.root, cwd).issue_action(action, **payload.model_dump(exclude={"root"}))
 
 
+class GitAccountRequest(BaseModel):
+    root: str = "."
+    # A host or clone URL; without one, the host behind the repository's `origin`.
+    host: str = ""
+    method: str = "token"
+    token: str = ""
+
+
+@app.get("/git/account", dependencies=[Depends(verify_api_key)], include_in_schema=False)
+async def git_account(http_request: Request, root: str = ".", host: str = "", wait: Optional[float] = Query(None, ge=0, le=300),
+                      fs: UserFS = Depends(get_filesystem)):
+    cwd = _get_session_cwd(http_request.headers.get("x-session-id"), fs)
+    return await GitRepository(fs, root, cwd).account(host, wait)
+
+
+@app.post("/git/account", dependencies=[Depends(verify_api_key)], include_in_schema=False)
+async def git_connect(http_request: Request, payload: GitAccountRequest, fs: UserFS = Depends(get_filesystem)):
+    cwd = _get_session_cwd(http_request.headers.get("x-session-id"), fs)
+    return await GitRepository(fs, payload.root, cwd).connect(payload.host, payload.method, payload.token)
+
+
+@app.delete("/git/account", dependencies=[Depends(verify_api_key)], include_in_schema=False)
+async def git_disconnect(http_request: Request, payload: GitAccountRequest, fs: UserFS = Depends(get_filesystem)):
+    cwd = _get_session_cwd(http_request.headers.get("x-session-id"), fs)
+    return await GitRepository(fs, payload.root, cwd).disconnect(payload.host)
+
+
 class GitActionRequest(BaseModel):
     root: str = "."
     files: list[str] = Field(default_factory=list)

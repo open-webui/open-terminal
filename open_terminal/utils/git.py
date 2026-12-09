@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 import signal
 import json
 import sys
@@ -10,6 +11,49 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 
 from open_terminal.env import sanitized_environ
+from open_terminal.utils import gitea, gitlab
+
+# Hosts found to serve the Gitea or GitLab API, so later requests skip the probe.
+HOSTS = {}
+CLIENTS = {"gitea": gitea.Gitea, "forgejo": gitea.Gitea, "gitlab": gitlab.GitLab}
+# Where each host makes an access token, with the scopes its client needs filled in where the host allows it.
+TOKEN_PAGES = {
+    "github": "/settings/tokens/new?scopes=repo,read:org,gist&description=Open%20Terminal",
+    "gitlab": "/-/user_settings/personal_access_tokens?name=Open%20Terminal&scopes=api",
+    "gitea": "/user/settings/applications",
+    "forgejo": "/user/settings/applications",
+}
+# Browser sign-ins waiting for approval, by user and host.
+LOGINS = {}
+# How long a git or gh command, or the start of a sign-in, may take.
+TIMEOUT = 60
+
+
+def remote(url, bare=False):
+    """The web host, base URL and path of a clone URL (or, with `bare`, a host name), or None."""
+    url = url.strip()
+    scp = re.fullmatch(r"[^/@:\s]+@([^/:\s]+):(.+)", url)
+    if scp:
+        url = f"ssh://{scp[1]}/{scp[2]}"
+    elif bare and "://" not in url:
+        url = f"https://{url}"
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https", "ssh") or not parts.hostname:
+        return None
+    # An SSH port is not the web port, so SSH remotes use HTTPS on the default port.
+    host = parts.hostname if parts.scheme == "ssh" else parts.netloc.rpartition("@")[2]
+    return host, f"{'https' if parts.scheme == 'ssh' else parts.scheme}://{host}", parts.path.strip("/").removesuffix(".git").split("/")
+
+
+def stop(process):
+    """Kill the process and everything it started."""
+    if os.name != "nt":
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    elif process.returncode is None:
+        process.kill()
 
 
 class GitRepository:
@@ -25,7 +69,8 @@ class GitRepository:
             raise HTTPException(403, "Access denied") from exc
         return os.path.realpath(path)
 
-    async def run(self, *args, check=True, program="git", input_data=None):
+    def prepare(self, args, program="git"):
+        """The command, environment and process options to run `program` as the terminal user."""
         env = {key: value for key, value in sanitized_environ().items() if not key.startswith("GIT_")}
         env.update(HOME=self.fs.home, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GH_PROMPT_DISABLED="1", LC_ALL="C")
         command = ["git", "-c", "core.quotePath=false", *args]
@@ -42,6 +87,10 @@ class GitRepository:
                 options = {"user": account.pw_uid, "group": account.pw_gid, "extra_groups": []}
             else:
                 command = ["sudo", "-H", "-n", "-u", self.fs.username, "--", *command]
+        return command, env, options
+
+    async def run(self, *args, check=True, program="git", input_data=None):
+        command, env, options = self.prepare(args, program)
         try:
             process = await asyncio.create_subprocess_exec(
                 *command, cwd=self.root, env=env, stdin=asyncio.subprocess.PIPE if input_data else asyncio.subprocess.DEVNULL,
@@ -70,20 +119,14 @@ class GitRepository:
             return output
 
         try:
-            out, err = await asyncio.wait_for(exchange(), timeout=60)
+            out, err = await asyncio.wait_for(exchange(), timeout=TIMEOUT)
             if check and process.returncode:
                 raise HTTPException(400, err.strip() or out.strip() or "Git operation failed")
             return process.returncode, out, err
         except asyncio.TimeoutError as exc:
-            raise HTTPException(408, "Git operation exceeded the 60 second limit") from exc
+            raise HTTPException(408, f"Git operation exceeded the {TIMEOUT} second limit") from exc
         finally:
-            if os.name != "nt":
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            elif process.returncode is None:
-                process.kill()
+            stop(process)
             for task in readers:
                 task.cancel()
             await asyncio.gather(*readers, return_exceptions=True)
@@ -111,6 +154,220 @@ class GitRepository:
             raise HTTPException(400, "File is outside the repository")
         self.checked_path(absolute)
         return path
+
+    async def forge(self):
+        """The GitHub, GitLab, Gitea or Forgejo host behind `origin`, or None."""
+        if hasattr(self, "_forge"):
+            return self._forge
+        self._forge = None
+        code, url, _ = await self.run("remote", "get-url", "origin", check=False)
+        parsed = None if code else remote(url)
+        if not parsed or len(parsed[2]) < 2 or not all(parsed[2]):
+            return None
+        host, base, path = parsed
+        provider = await self.provider(host, base)
+        # Only GitLab nests projects in groups.
+        if provider and (len(path) == 2 or provider == "gitlab"):
+            self._forge = {"provider": provider, "host": host, "base": base, "owner": "/".join(path[:-1]), "repo": path[-1]}
+        return self._forge
+
+    async def provider(self, host, base):
+        """'github', 'gitlab', 'gitea' or 'forgejo' for the host, or None."""
+        provider = (
+            {"github.com": "github", "gitlab.com": "gitlab"}.get(urlsplit(base).hostname)
+            or HOSTS.get(base) or await gitea.detect(base) or await gitlab.detect(base)
+        )
+        if provider in CLIENTS:
+            HOSTS[base] = provider
+        elif provider is None:
+            # GitHub Enterprise hosts are only recognised once `gh` is signed in to them.
+            try:
+                code, _, _ = await self.run("auth", "status", "--hostname", host, program="gh", check=False)
+                provider = "github" if code == 0 else None
+            except HTTPException:
+                provider = None
+        return provider
+
+    async def credential(self, operation, forge, **fields):
+        """Run `git credential` for the host, so pushes and API calls share one login."""
+        lines = [f"protocol={urlsplit(forge['base']).scheme}", f"host={forge['host']}", *(f"{key}={value}" for key, value in fields.items())]
+        code, output, _ = await self.run("credential", operation, check=operation != "fill", input_data=("\n".join(lines) + "\n\n").encode())
+        if operation == "fill":
+            # With prompts disabled, a missing credential is a failed fill.
+            return next((line[9:] for line in output.splitlines() if line.startswith("password=")), None) if code == 0 else None
+
+    async def client(self, forge, token=None):
+        """An API client for a GitLab, Gitea or Forgejo host, signed in with the given or saved token."""
+        token = token or await self.credential("fill", forge)
+        if not token:
+            raise HTTPException(401, f"Connect to {forge['host']} first")
+        return CLIENTS[forge["provider"]](forge, token)
+
+    async def sign_in(self, host=""):
+        """The host to sign in to: the one named, or else the one behind `origin`."""
+        if host:
+            parsed = remote(host, bare=True)
+            provider = parsed and await self.provider(parsed[0], parsed[1])
+            if not provider:
+                raise HTTPException(400, f"{parsed[0] if parsed else host} is not a GitHub, GitLab, Gitea or Forgejo host")
+            # No repository: API clients only use the host.
+            return {"provider": provider, "host": parsed[0], "base": parsed[1], "owner": "", "repo": ""}
+        if not await self.detect():
+            raise HTTPException(400, "Not a Git repository")
+        forge = await self.forge()
+        if not forge:
+            raise HTTPException(400, "The origin remote is not on GitHub, GitLab, Gitea or Forgejo")
+        return forge
+
+    async def hosts(self):
+        """Hosts git has a sign-in for. `gh auth setup-git` and token sign-ins both leave a setting for the host."""
+        _, output, _ = await self.run("config", "--global", "--get-regexp", r"^credential\..+\.(helper|username)$", check=False)
+        hosts = []
+        for line in output.splitlines():
+            host = urlsplit(line.split(" ", 1)[0].removeprefix("credential.").rpartition(".")[0]).netloc
+            # `gh auth setup-git` also sets up gists, which aren't a separate account.
+            if host and not host.startswith("gist.") and host not in hosts:
+                hosts.append(host)
+        return hosts
+
+    async def account(self, host="", wait=None):
+        """Who is signed in to the host, how to sign in, and the browser sign-in still waiting for approval."""
+        forge = await self.sign_in(host)
+        info = {
+            "provider": forge["provider"], "host": forge["host"], "base": forge["base"],
+            "methods": ["token"], "token_url": forge["base"] + TOKEN_PAGES[forge["provider"]],
+            "account": None, "login": None, "hosts": await self.hosts(),
+        }
+        if forge["provider"] == "github":
+            try:
+                code, _, _ = await self.run("--version", program="gh", check=False)
+            except HTTPException:
+                code = 1
+            # Signing in to GitHub goes through `gh`.
+            info["methods"] = [] if code else ["device", "token"]
+        key = (self.fs.username, forge["host"])
+        login = LOGINS.get(key)
+        if login and wait:
+            await asyncio.wait({login["task"]}, timeout=wait)
+        if login and "error" in login:
+            LOGINS.pop(key, None)
+            return {**info, "login": {"error": login["error"]}}
+        if login:
+            return {**info, "login": {"code": login["code"], "url": login["url"]}}
+        if forge["provider"] == "github":
+            if info["methods"]:
+                _, output, _ = await self.run("api", "user", "--jq", ".login", "--hostname", forge["host"], program="gh", check=False)
+                info["account"] = output.strip() or None
+            return info
+        try:
+            async with await self.client(forge) as client:
+                return {**info, "account": await client.account()}
+        except HTTPException:
+            return info
+
+    async def connect(self, host="", method="token", token=""):
+        """Sign the terminal user in to the host: with an access token, or on GitHub with a one-time code."""
+        forge = await self.sign_in(host)
+        if method == "device":
+            if forge["provider"] != "github":
+                raise HTTPException(400, f"Sign in to {forge['host']} with an access token")
+            await self.device_login(forge)
+            return await self.account(host)
+        if method != "token":
+            raise HTTPException(400, "Unknown sign-in method")
+        token = token.strip()
+        if not token:
+            raise HTTPException(400, "Enter an access token")
+        if forge["provider"] == "github":
+            try:
+                await self.run("auth", "login", "--hostname", forge["host"], "--git-protocol", "https", "--with-token", program="gh", input_data=f"{token}\n".encode())
+            except HTTPException as exc:
+                # gh follows the reason with a command to run, which the form can't use.
+                raise HTTPException(400, exc.detail.splitlines()[0]) from exc
+            await self.run("auth", "setup-git", "--hostname", forge["host"], program="gh")
+            return await self.account(host)
+        async with await self.client(forge, token) as client:
+            try:
+                account = await client.account()
+            except HTTPException as exc:
+                raise HTTPException(400, f"{forge['host']} rejected the token") from exc
+        _, helpers, _ = await self.run("config", "--get-all", "credential.helper", check=False)
+        if not helpers.strip():
+            await self.run("config", "--global", "credential.helper", "store")
+        await self.credential("approve", forge, username=account, password=token)
+        await self.run("config", "--global", f"credential.{forge['base']}.username", account)
+        return await self.account(host)
+
+    async def device_login(self, forge):
+        """Start `gh auth login --web` and keep it running until the code is approved or expires."""
+        key = (self.fs.username, forge["host"])
+        login = LOGINS.get(key)
+        if login and "error" not in login:
+            return
+        command, env, options = self.prepare(("auth", "login", "--hostname", forge["host"], "--git-protocol", "https", "--web"), "gh")
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command, cwd=self.root, env={**env, "NO_COLOR": "1"}, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=os.name != "nt", **options,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "gh is unavailable") from exc
+        output = ""
+
+        async def read_code():
+            nonlocal output
+            while line := await process.stdout.readline():
+                output += line.decode("utf-8", errors="replace")
+                code, url = re.search(r"one-time code: (\S+)", output), re.search(r"web browser: (\S+)", output)
+                if code and url:
+                    return code[1], url[1]
+            return None
+
+        try:
+            found = await asyncio.wait_for(read_code(), timeout=TIMEOUT)
+        except asyncio.TimeoutError:
+            found = None
+        if not found:
+            stop(process)
+            await process.wait()
+            raise HTTPException(400, output.strip() or f"gh could not start signing in to {forge['host']}")
+        login = {"code": found[0], "url": found[1], "process": process}
+        login["task"] = asyncio.create_task(self.finish_login(key, login, forge))
+        LOGINS[key] = login
+
+    async def finish_login(self, key, login, forge):
+        process = login["process"]
+        output = (await process.stdout.read()).decode("utf-8", errors="replace").strip()
+        await process.wait()
+        error = None
+        if process.returncode:
+            # gh ends with the reason it stopped, such as an expired code.
+            error = output.splitlines()[-1] if output else f"gh exited with code {process.returncode}"
+        else:
+            try:
+                await self.run("auth", "setup-git", "--hostname", forge["host"], program="gh")
+            except HTTPException as exc:
+                error = exc.detail
+        # Signing out while waiting removes the sign-in.
+        if LOGINS.get(key) is not login:
+            return
+        if error:
+            login["error"] = error
+        else:
+            LOGINS.pop(key)
+
+    async def disconnect(self, host=""):
+        forge = await self.sign_in(host)
+        login = LOGINS.pop((self.fs.username, forge["host"]), None)
+        if login:
+            stop(login["process"])
+            return {"message": ""}
+        if forge["provider"] == "github":
+            await self.run("auth", "logout", "--hostname", forge["host"], program="gh")
+        else:
+            await self.credential("reject", forge)
+            await self.run("config", "--global", "--unset-all", f"credential.{forge['base']}.username", check=False)
+        return {"message": ""}
 
     async def status(self):
         if not await self.detect():
@@ -209,7 +466,6 @@ class GitRepository:
         return [dict(zip(("hash", "short_hash", "author", "date", "message"), [fields[i].lstrip("\n"), *fields[i + 1:i + 5]])) for i in range(0, len(fields) - 5, 5)]
 
     async def show(self, commit):
-        import re
         if not re.fullmatch(r"[0-9a-fA-F]{40,64}", commit):
             raise HTTPException(400, "Expected a commit hash")
         if not await self.detect():
@@ -247,13 +503,28 @@ class GitRepository:
         if not await self.detect():
             return {"available": False} if view == "capabilities" else []
         if view == "capabilities":
+            forge = await self.forge()
+            info = {"provider": None, "host": None, "base": None, "account": None}
+            if forge:
+                info.update(provider=forge["provider"], host=forge["host"], base=forge["base"])
+            if forge and forge["provider"] != "github":
+                try:
+                    async with await self.client(forge) as client:
+                        return {**info, **await client.capabilities(), "account": await client.account()}
+                except HTTPException:
+                    return {**info, "available": False}
             try:
                 code, _, _ = await self.run("--version", program="gh", check=False)
                 if code:
-                    return {"available": False}
+                    return {**info, "available": False}
                 code, output, _ = await self.run("repo", "view", "--json", "nameWithOwner,defaultBranchRef,hasIssuesEnabled,pullRequests,issues", program="gh", check=False)
                 repo = json.loads(output) if code == 0 else {}
+                if code == 0 and forge:
+                    _, login, _ = await self.run("api", "user", "--jq", ".login", "--hostname", forge["host"], program="gh", check=False)
+                    info["account"] = login.strip() or None
                 return {
+                    **info,
+                    "provider": info["provider"] or ("github" if code == 0 else None),
                     "available": code == 0,
                     "default_branch": (repo.get("defaultBranchRef") or {}).get("name", "main"),
                     "issues": code == 0 and repo.get("hasIssuesEnabled", True),
@@ -262,27 +533,31 @@ class GitRepository:
                     "open_issues": (repo.get("issues") or {}).get("totalCount"),
                 }
             except HTTPException:
-                return {"available": False}
+                return {**info, "available": False}
+        if view not in ("list", "view", "diff", "checks"):
+            raise HTTPException(400, "Unknown pull request view")
+        if view == "list" and state not in ("open", "closed", "merged", "all"):
+            raise HTTPException(400, "Invalid pull request state")
+        if view != "list" and number <= 0:
+            raise HTTPException(400, "Select a pull request")
+        forge = await self.forge()
+        if forge and forge["provider"] != "github":
+            async with await self.client(forge) as client:
+                return await client.pull_requests(view, number, state, search)
         fields = "number,title,state,isDraft,author,headRefName,baseRefName,url,body,mergeable,reviewDecision"
         if view == "list":
-            if state not in ("open", "closed", "merged", "all"):
-                raise HTTPException(400, "Invalid pull request state")
             args = ["pr", "list", "--state", state, "--limit", "50", "--json", fields + ",statusCheckRollup,updatedAt,labels"]
             if search.strip():
                 args += ["--search", search.strip()]
-        elif number <= 0:
-            raise HTTPException(400, "Select a pull request")
         elif view == "view":
             args = ["pr", "view", str(number), "--json", fields + ",comments,reviews,statusCheckRollup,reviewRequests,assignees,labels"]
         elif view == "diff":
             args = ["pr", "diff", str(number), "--color=never"]
-        elif view == "checks":
+        else:
             code, output, error = await self.run("pr", "checks", str(number), "--json", "bucket,completedAt,description,event,link,name,startedAt,state,workflow", program="gh", check=False)
             if code not in (0, 1, 8):
                 raise HTTPException(400, error.strip() or "Cannot read checks")
             return {"items": json.loads(output) if output.strip() else []}
-        else:
-            raise HTTPException(400, "Unknown pull request view")
         _, output, _ = await self.run(*args, program="gh")
         if view == "list":
             # `search` tells the client these items were already searched by GitHub.
@@ -341,6 +616,24 @@ class GitRepository:
             args = ["pr", "merge", str(number), "--" + method]
         else:
             raise HTTPException(400, "Unknown pull request action")
+        forge = await self.forge()
+        if forge and forge["provider"] != "github":
+            async with await self.client(forge) as client:
+                if action != "checkout":
+                    return await client.pull_request_action(action, number, title, body, base, head, draft, method)
+                branch, ref = await client.head(number)
+            # A deleted head branch is reported as its ref.
+            if branch.startswith(("refs/", "-")):
+                branch = ref.removesuffix("/head")
+            await self.run("check-ref-format", "--branch", branch)
+            await self.run("fetch", "origin", ref)
+            code, _, _ = await self.run("show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
+            if code:
+                await self.run("switch", "-c", branch, "FETCH_HEAD")
+            else:
+                await self.run("switch", branch)
+                await self.run("merge", "--ff-only", "FETCH_HEAD")
+            return {"message": ""}
         _, output, _ = await self.run(*args, program="gh")
         return {"message": output.strip()}
 
@@ -360,6 +653,10 @@ class GitRepository:
             args = ["issue", "view", str(number), "--json", fields + ",body,comments,createdAt"]
         else:
             raise HTTPException(400, "Unknown issue view")
+        forge = await self.forge()
+        if forge and forge["provider"] != "github":
+            async with await self.client(forge) as client:
+                return await client.issues(view, number, state, search)
         _, output, _ = await self.run(*args, program="gh")
         # `search` tells the client these items were already searched by GitHub.
         return {"items": json.loads(output), "search": search.strip()} if view == "list" else json.loads(output)
@@ -391,6 +688,10 @@ class GitRepository:
             raise HTTPException(400, "Unknown issue action")
         if action in ("close", "reopen") and body.strip():
             args += ["--comment", body]
+        forge = await self.forge()
+        if forge and forge["provider"] != "github":
+            async with await self.client(forge) as client:
+                return await client.issue_action(action, number, title, body, reason)
         _, output, _ = await self.run(*args, program="gh")
         return {"message": output.strip()}
 
