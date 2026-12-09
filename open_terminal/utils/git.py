@@ -8,6 +8,7 @@ import json
 import sys
 from urllib.parse import urlsplit
 
+import httpx
 from fastapi import HTTPException
 
 from open_terminal.env import sanitized_environ
@@ -43,6 +44,20 @@ def remote(url, bare=False):
     # An SSH port is not the web port, so SSH remotes use HTTPS on the default port.
     host = parts.hostname if parts.scheme == "ssh" else parts.netloc.rpartition("@")[2]
     return host, f"{'https' if parts.scheme == 'ssh' else parts.scheme}://{host}", parts.path.strip("/").removesuffix(".git").split("/")
+
+
+async def enterprise(base):
+    """'github' when the host is GitHub Enterprise, otherwise None."""
+    if urlsplit(base).hostname.endswith(".ghe.com"):
+        return "github"
+    async with httpx.AsyncClient(timeout=5) as client:
+        try:
+            response = await client.get(f"{base}/api/v3/meta")
+            data = response.json()
+        except (httpx.HTTPError, ValueError):
+            return None
+    # Only Enterprise Server reports its version here.
+    return "github" if response.status_code == 200 and isinstance(data, dict) and "installed_version" in data else None
 
 
 def stop(process):
@@ -175,12 +190,12 @@ class GitRepository:
         """'github', 'gitlab', 'gitea' or 'forgejo' for the host, or None."""
         provider = (
             {"github.com": "github", "gitlab.com": "gitlab"}.get(urlsplit(base).hostname)
-            or HOSTS.get(base) or await gitea.detect(base) or await gitlab.detect(base)
+            or HOSTS.get(base) or await gitea.detect(base) or await gitlab.detect(base) or await enterprise(base)
         )
-        if provider in CLIENTS:
+        if provider:
             HOSTS[base] = provider
-        elif provider is None:
-            # GitHub Enterprise hosts are only recognised once `gh` is signed in to them.
+        else:
+            # An Enterprise host behind sign-in is still known to `gh` once it is signed in.
             try:
                 code, _, _ = await self.run("auth", "status", "--hostname", host, program="gh", check=False)
                 provider = "github" if code == 0 else None
@@ -657,7 +672,13 @@ class GitRepository:
         if forge and forge["provider"] != "github":
             async with await self.client(forge) as client:
                 return await client.issues(view, number, state, search)
-        _, output, _ = await self.run(*args, program="gh")
+        code, output, error = await self.run(*args, program="gh", check=False)
+        if code and 'Unknown JSON field: "stateReason"' in error:
+            # Older GitHub CLI releases, such as Debian's, can't report why an issue was closed.
+            args = [arg.replace(",stateReason", "") for arg in args]
+            _, output, _ = await self.run(*args, program="gh")
+        elif code:
+            raise HTTPException(400, error.strip() or output.strip() or "Git operation failed")
         # `search` tells the client these items were already searched by GitHub.
         return {"items": json.loads(output), "search": search.strip()} if view == "list" else json.loads(output)
 
