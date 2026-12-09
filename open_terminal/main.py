@@ -139,8 +139,15 @@ def get_system_prompt() -> str:
     return prompt
 
 
-_EXECUTE_DESCRIPTION = (
-    "Run a shell command in the background and return a command ID.\n\n"
+_EXECUTE_DESCRIPTION = "Run a shell command and return a tracked process ID. "
+if not EXECUTE_TIMEOUT:
+    _EXECUTE_DESCRIPTION += (
+        "Always pass wait (e.g. 30) for normal commands; "
+        "omitting wait returns immediately without waiting for output. "
+    )
+_EXECUTE_DESCRIPTION += (
+    "For background or interactive commands, pass wait=0 and do not background "
+    "or detach the command in the shell so it stays tracked.\n\n"
     + get_system_info()
 )
 if EXECUTE_DESCRIPTION:
@@ -705,7 +712,7 @@ async def read_skill(
     "/files/list",
     operation_id="list_files",
     summary="List directory contents",
-    description="Return a structured listing of files and directories at the given path.",
+    description="Return a structured listing of files and directories at the given path (non-recursive).",
     dependencies=[Depends(verify_api_key)],
     responses={
         404: {"description": "Directory not found."},
@@ -927,7 +934,7 @@ async def compare_files(http_request: Request, payload: CompareRequest, fs: User
     "/files/read",
     operation_id="read_file",
     summary="Read a file",
-    description="Read a file and return its contents. Supports text files and images (PNG, JPEG, WebP, etc.). For text files you can optionally request a specific line range. Images are returned as binary so you can view and analyze them directly. Use display_file to show a file to the user.",
+    description="Read a file and return its contents. Supports text files, documents (PDF, DOCX, XLSX, PPTX, etc.), and images (PNG, JPEG, WebP, etc.). For text files and documents you can optionally request a specific line range. Images are returned as binary so you can view and analyze them directly. Use display_file to show a file to the user without calling read_file first.",
     dependencies=[Depends(verify_api_key)],
     responses={
         404: {"description": "File not found."},
@@ -987,7 +994,7 @@ async def read_file(
     "/files/display",
     operation_id="display_file",
     summary="Display a file to the user",
-    description="Open a file in the user's file viewer so they can see it. Use this when the user wants to view or look at a file. This does not return file content to you — use read_file if you need to read the content yourself.",
+    description="Open a file in the user's file viewer so they can see it. Use this when the user wants to view or look at a file. This does not return file content to you. You do not need to call read_file first; use it only if you need to read the content yourself.",
     dependencies=[Depends(verify_api_key)],
     responses={
         401: {"description": "Invalid or missing API key."},
@@ -995,7 +1002,7 @@ async def read_file(
 )
 async def display_file(
     http_request: Request,
-    path: str = Query(..., description="Absolute path to the file to display."),
+    path: str = Query(..., description="Path to the file to display."),
     fs: UserFS = Depends(get_filesystem),
 ):
     """Signal that a file should be displayed to the user.
@@ -1242,7 +1249,7 @@ async def grep_search(
     ),
     include: Optional[list[str]] = Query(
         None,
-        description="Glob patterns to filter files (e.g. '*.py'). Files must match at least one pattern.",
+        description="Glob patterns to filter filenames only, without paths (e.g. '*.py', not '**/*.py'). Files must match at least one pattern.",
     ),
     match_per_line: bool = Query(
         True,
@@ -1426,7 +1433,7 @@ async def match_files(
     "/files/search",
     operation_id="search_files",
     summary="Search files by name",
-    description="Search for files and subdirectories by ranked filename match.",
+    description="Search for files and subdirectories by ranked filename match only (not file contents). Use grep_search for file contents, match_files for name and contents, or glob_search for glob patterns.",
     dependencies=[Depends(verify_api_key)],
     responses={
         404: {"description": "Search directory not found."},
@@ -1478,8 +1485,8 @@ async def search_files(
 @app.get(
     "/files/glob",
     operation_id="glob_search",
-    summary="Search files by name",
-    description="Search for files and subdirectories by name within a specified directory using glob patterns. Results will include the relative path, type, size, and modification time.",
+    summary="Search files by glob pattern",
+    description="Search for files and subdirectories recursively under path using filename or relative-path globs (e.g. '*.py' matches across all subdirectories; do not use '**'). Results will include the relative path, type, size, and modification time.",
     dependencies=[Depends(verify_api_key)],
     responses={
         404: {"description": "Search directory not found."},
@@ -1488,10 +1495,10 @@ async def search_files(
 )
 async def glob_search(
     http_request: Request,
-    pattern: str = Query(..., description="Glob pattern to search for (e.g. '*.py')."),
+    pattern: str = Query(..., description="Glob pattern to search for (e.g. '*.py', not '**/*.py')."),
     path: str = Query(".", description="Directory to search within."),
     exclude: Optional[list[str]] = Query(
-        None, description="Glob patterns to exclude from search results."
+        None, description="Glob patterns to exclude from search results (e.g. '*.pyc', not '**/*.pyc')."
     ),
     type: Optional[str] = Query(
         "any",
@@ -1868,7 +1875,7 @@ async def execute(
     request: ExecRequest,
     wait: Optional[float] = Query(
         None,
-        description="Seconds to wait for the command to finish before returning. If the command completes in time, output is included inline. Null to return immediately.",
+        description="Seconds to wait for the command to finish before returning. If the command completes in time, output is included inline. Use 0 to return immediately.",
         ge=0,
         le=300,
     ),
@@ -1945,7 +1952,7 @@ async def execute(
     "/execute/{process_id}/status",
     operation_id="get_process_status",
     summary="Get command status and output",
-    description="Returns new output since the given offset, process status, and exit code. Reads do not consume output; each reader keeps its own offset.",
+    description="Returns new output since the given offset, process status, and exit code. Reads do not consume output; each reader keeps its own offset. Use the process ID from run_command or list_processes, not an OS PID.",
     dependencies=[Depends(verify_api_key)],
     responses={
         404: {"description": "Process not found."},
@@ -1957,7 +1964,7 @@ async def get_status(
     http_request: Request,
     wait: Optional[float] = Query(
         None,
-        description="Seconds to wait for the process to finish before returning. Returns early if the process exits. Null to return immediately.",
+        description="Seconds to wait for the process to finish before returning. Returns early if the process exits. Use 0 to return immediately.",
         ge=0,
         le=300,
     ),
@@ -1997,7 +2004,7 @@ async def get_status(
     "/execute/{process_id}/input",
     operation_id="send_process_input",
     summary="Send input to a running command",
-    description="Write text to the process's stdin. Include newline characters as needed.",
+    description="Write text to the process's stdin. Include newline characters as needed. Use the process ID from run_command or list_processes, not an OS PID.",
     dependencies=[Depends(verify_api_key)],
     responses={
         404: {"description": "Process not found."},
@@ -2032,7 +2039,7 @@ async def send_input(process_id: str, body: InputRequest, http_request: Request)
     "/execute/{process_id}",
     operation_id="kill_process",
     summary="Kill a running command",
-    description="Stop the command gracefully, then force termination after 3 seconds. Use force=true to skip the grace period.",
+    description="Stop the command gracefully, then force termination after 3 seconds. Use force=true to skip the grace period. Use the process ID from run_command or list_processes, not an OS PID.",
     dependencies=[Depends(verify_api_key)],
     responses={
         404: {"description": "Process not found."},
