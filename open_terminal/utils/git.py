@@ -333,7 +333,8 @@ class GitRepository:
             nonlocal output
             while line := await process.stdout.readline():
                 output += line.decode("utf-8", errors="replace")
-                code, url = re.search(r"one-time code: (\S+)", output), re.search(r"web browser: (\S+)", output)
+                code = re.search(r"one-time code(?::\s*|\s*\()([A-Z0-9]{4}-[A-Z0-9]{4})", output, re.I)
+                url = re.search(r"web browser:\s+(\S+)", output)
                 if code and url:
                     return code[1], url[1]
             return None
