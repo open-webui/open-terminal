@@ -24,7 +24,8 @@ from PIL import Image
 from fastapi import WebSocket, WebSocketDisconnect
 from open_terminal.frames import FrameWindow
 from open_terminal.env import (
-    BROWSER_CDP_URL, BROWSER_MODE, BROWSER_NO_SANDBOX, BROWSER_USER_DATA_DIR,
+    BROWSER_CDP_URL, BROWSER_MODE, BROWSER_NO_SANDBOX, BROWSER_NO_SANDBOX_SET,
+    BROWSER_USER_DATA_DIR,
     sanitized_environ,
 )
 from .rewrite import target_url
@@ -330,6 +331,18 @@ async def get_host(session):
             "--disable-dev-shm-usage",
         ]
         if BROWSER_NO_SANDBOX:
+            args.append("--no-sandbox")
+        elif (
+            os.name != "nt"
+            and os.getuid() == 0
+            and not session.fs.username
+            and not BROWSER_NO_SANDBOX_SET
+        ):
+            # Chromium refuses to start as root with its sandbox enabled.
+            log.warning(
+                "Chrome would run as root, so --no-sandbox was added. "
+                "Set OPEN_TERMINAL_BROWSER_NO_SANDBOX=false to keep the sandbox."
+            )
             args.append("--no-sandbox")
         if os.name == "nt":
             host = await windows_host(args, profile, session.fs.home)
