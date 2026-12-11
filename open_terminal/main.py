@@ -1725,7 +1725,13 @@ async def archive_paths(
     task = asyncio.create_task(asyncio.to_thread(_build_zip))
     try:
         await asyncio.shield(task)
-        return TemporaryFileResponse(temporary, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{archive_name}.zip"'})
+        disposition = f'attachment; filename="{archive_name}.zip"'
+        try:
+            disposition.encode("latin-1")
+        except UnicodeEncodeError:
+            # Header values are latin-1 only: send the real name as RFC 5987 filename*.
+            disposition = f"attachment; filename=\"download.zip\"; filename*=UTF-8''{url_quote(archive_name)}.zip"
+        return TemporaryFileResponse(temporary, media_type="application/zip", headers={"Content-Disposition": disposition})
     except BaseException:
         stop.set()
         await asyncio.gather(task, return_exceptions=True)
