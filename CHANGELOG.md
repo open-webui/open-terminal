@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.19.1] - 2026-12-11
+
+### Added
+
+- Added GitLab, Gitea, and Forgejo support to Open WebUI's Git panel. Browse and search pull requests, read changed files and review comments, check build results, switch to a request's branch, create requests, approve them, and merge them. GitLab merge requests use the project's merge settings; requesting changes on GitLab is not supported yet.
+- Added issues for GitLab, Gitea, and Forgejo in the Git panel. Search and read issues and their comments, create and edit issues, reply, close them, or reopen them.
+- Added sign-in and sign-out from the machine's Settings → Git accounts in Open WebUI. GitHub supports a one-time browser code or an access token; GitLab, Gitea, and Forgejo use access tokens. You can sign in before cloning a private repository. Sign-ins are saved on the machine and reused across repositories, including HTTPS clone, pull, and push.
+- Added recognition of self-hosted GitLab, Gitea, and Forgejo servers, plus GitHub Enterprise, so you can add your own server in Git accounts and sign in there. See the [Git host setup instructions](docs/configuration.md#git-hosts).
+
+### Changed
+
+- The full, agents, and CUDA Docker images now install GitHub CLI from GitHub's own packages instead of Debian's older version. This restores details such as why a GitHub issue was closed.
+
+### Fixed
+
+- Fixed GitHub sign-in failing to show the one-time code with GitHub CLI 2.106.1. Both the old and new code formats are now recognized.
+- Fixed the GitHub Issues list failing to load on machines with older GitHub CLI versions. Issues now load even when that version cannot report why an issue was closed.
+
 ## [0.19.0] - 2026-12-07
 
 ### Added
