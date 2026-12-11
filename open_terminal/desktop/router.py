@@ -194,7 +194,14 @@ class Desktop:
             stderr=output,
         )
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(input), timeout)
+            try:
+                stdout, stderr = await asyncio.wait_for(
+                    process.communicate(input), timeout
+                )
+            except TimeoutError:
+                raise RuntimeError(
+                    f"Desktop command timed out after {timeout}s: {command[0]}"
+                ) from None
             if process.returncode:
                 raise RuntimeError(
                     (stderr or b"").decode(errors="replace")[-1000:]
@@ -533,6 +540,19 @@ class ActionRequest(BaseModel):
     )
 
 
+async def pointer_at(desktop, x, y):
+    # `mousemove --sync` waits for a motion event, which never arrives when the
+    # pointer is already at the target, so the command would time out.
+    try:
+        output = await desktop.run("xdotool", "getmouselocation", "--shell")
+    except Exception:
+        return False
+    location = dict(
+        line.split("=", 1) for line in output.decode().split() if "=" in line
+    )
+    return location.get("X") == str(x) and location.get("Y") == str(y)
+
+
 async def perform_action(desktop, body):
     if hasattr(desktop, "perform"):
         try:
@@ -542,7 +562,7 @@ async def perform_action(desktop, body):
         await asyncio.sleep(0.1)
         return
     button = str({"left": 1, "middle": 2, "right": 3}[body.button])
-    if body.x is not None:
+    if body.x is not None and not await pointer_at(desktop, body.x, body.y):
         await desktop.run(
             "xdotool", "mousemove", "--sync", str(body.x), str(body.y)
         )
@@ -557,16 +577,12 @@ async def perform_action(desktop, body):
             button,
         )
     elif body.action == "drag":
+        # A zero-length drag (target == current pointer) would hang on --sync.
+        steps = ["mousedown", button]
+        if not await pointer_at(desktop, body.to_x, body.to_y):
+            steps += ["mousemove", "--sync", str(body.to_x), str(body.to_y)]
         try:
-            await desktop.run(
-                "xdotool",
-                "mousedown",
-                button,
-                "mousemove",
-                "--sync",
-                str(body.to_x),
-                str(body.to_y),
-            )
+            await desktop.run("xdotool", *steps)
         finally:
             await desktop.run("xdotool", "mouseup", button)
     elif body.action == "scroll":
