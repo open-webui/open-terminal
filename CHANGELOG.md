@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.19.2] - 2026-12-14
+
+### Changed
+
+- When the assistant runs a command in Open WebUI, it now gets the output as soon as the command finishes. Quick tasks like searching files no longer trigger a second reply when they finish.
+- By default, Open Terminal waits up to five minutes for a result. If the command takes longer, it keeps running in the background and Open Terminal returns a command ID so you can check on it later. For a server or a program that watches for file changes, set `background` to `true` to get the ID right away.
+
 ## [0.19.1] - 2026-12-11
 
 ### Added
