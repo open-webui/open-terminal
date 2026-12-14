@@ -140,7 +140,8 @@ def get_system_prompt() -> str:
 
 
 _EXECUTE_DESCRIPTION = (
-    "Run a shell command in the background and return a command ID.\n\n"
+    "Run a shell command and return its output once it finishes. A command still running after the wait "
+    "keeps running and returns a command ID. Set background to true to return the ID right away.\n\n"
     + get_system_info()
 )
 if EXECUTE_DESCRIPTION:
@@ -263,6 +264,10 @@ class ExecRequest(BaseModel):
     env: Optional[dict[str, str]] = Field(
         None,
         description="Extra environment variables merged into the subprocess environment.",
+    )
+    background: bool = Field(
+        False,
+        description="Return right away with a command ID instead of waiting for the command to finish. Use it for commands that keep running, such as servers and watchers.",
     )
 
 
@@ -1868,7 +1873,7 @@ async def execute(
     request: ExecRequest,
     wait: Optional[float] = Query(
         None,
-        description="Seconds to wait for the command to finish before returning. If the command completes in time, output is included inline. Null to return immediately.",
+        description="Seconds to wait for the command to finish before returning; it keeps running after that. Defaults to 300. Ignored when background is true.",
         ge=0,
         le=300,
     ),
@@ -1921,8 +1926,11 @@ async def execute(
     _processes[process_id] = background_process
     _notify_process_list()
 
-    if wait is None and EXECUTE_TIMEOUT:
-        wait = EXECUTE_TIMEOUT
+    if request.background:
+        wait = None
+    elif wait is None:
+        # The most `wait` accepts.
+        wait = EXECUTE_TIMEOUT or 300
     if wait is not None:
         try:
             await asyncio.wait_for(
