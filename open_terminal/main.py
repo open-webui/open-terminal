@@ -27,7 +27,7 @@ from urllib.parse import quote as url_quote, unquote
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
-from open_terminal.browser.router import BrowserCORSMiddleware
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.formparsers import MultiPartParser, MultiPartException, parse_options_header
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
@@ -36,7 +36,7 @@ from open_terminal.agents import discovery as agent_discovery, sessions as agent
 from open_terminal.agents.router import router as agent_router
 from open_terminal import tunnel
 from open_terminal.dependencies import get_filesystem, matches_api_key, verify_api_key
-from open_terminal.env import API_KEY, BINARY_FILE_MIME_PREFIXES, CORS_ALLOWED_ORIGINS, ENABLE_BROWSER, ENABLE_DESKTOP, ENABLE_NOTEBOOKS, ENABLE_SYSTEM_PROMPT, ENABLE_TERMINAL, EXECUTE_DESCRIPTION, EXECUTE_TIMEOUT, FILE_BROWSER_ROOT, LOG_DIR, MAX_TERMINAL_SESSIONS, MULTI_USER, OPEN_TERMINAL_INFO, PROCESS_LOG_RETENTION, SESSION_CWD_TTL, SYSTEM_PROMPT, TERMINAL_TERM
+from open_terminal.env import API_KEY, BINARY_FILE_MIME_PREFIXES, BROWSER_MODE, CORS_ALLOWED_ORIGINS, ENABLE_BROWSER, ENABLE_DESKTOP, ENABLE_NOTEBOOKS, ENABLE_SYSTEM_PROMPT, ENABLE_TERMINAL, EXECUTE_DESCRIPTION, EXECUTE_TIMEOUT, FILE_BROWSER_ROOT, LOG_DIR, MAX_TERMINAL_SESSIONS, MULTI_USER, OPEN_TERMINAL_INFO, PROCESS_LOG_RETENTION, SESSION_CWD_TTL, SYSTEM_PROMPT, TERMINAL_TERM
 from open_terminal.env import sanitized_environ
 from open_terminal.utils.runner import PipeRunner, ProcessRunner, create_runner, read_pty, write_pty, PtyRunner, windows_command_shell
 from open_terminal.utils.fs import UserFS, FullFileResponse as FileResponse, TemporaryFileResponse, edit_patch, text_file_response, line_range_offsets
@@ -233,7 +233,7 @@ app.include_router(agent_router)
 app.include_router(tunnel.router)
 app.add_middleware(NormalizeNullQueryMiddleware)
 app.add_middleware(
-    BrowserCORSMiddleware,
+    CORSMiddleware,
     allow_origins=[o.strip() for o in CORS_ALLOWED_ORIGINS.split(",")],
     allow_credentials=True,
     allow_methods=["*"],
@@ -526,7 +526,7 @@ async def get_config():
             "git": shutil.which("git") is not None,
             "events": True,
             "agents": bool(agent_sessions.PROVIDERS),
-            "browser": ENABLE_BROWSER,
+            "browser": ENABLE_BROWSER and (BROWSER_MODE == "personal" or find_browser() is not None),
             "desktop": ENABLE_DESKTOP and desktop_available(),
         },
     }
@@ -2873,6 +2873,7 @@ if ENABLE_NOTEBOOKS:
 
 # Browser tabs share the terminal's authenticated user and chat context.
 if ENABLE_BROWSER:
+    from open_terminal.browser.chrome import find_browser
     from open_terminal.browser.router import router as browser_router
     app.include_router(browser_router)
 

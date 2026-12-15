@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import websockets
@@ -27,10 +27,30 @@ from open_terminal.env import (
     BROWSER_CDP_URL, BROWSER_MODE, BROWSER_NO_SANDBOX, BROWSER_USER_DATA_DIR,
     sanitized_environ,
 )
-from .rewrite import target_url
 
 log = logging.getLogger(__name__)
 ref_ids = count(1)
+
+
+def target_url(url: str) -> str:
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+    ):
+        raise ValueError("Only HTTP(S) URLs can be opened in Browser")
+    parsed.port  # Validate malformed port numbers before dispatching a request.
+    return urlunsplit(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path or "/",
+            parsed.query,
+            parsed.fragment,
+        )
+    )
 
 
 def find_browser():

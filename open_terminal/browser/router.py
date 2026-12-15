@@ -1,4 +1,4 @@
-"""Owned browser sessions and capability-scoped iframe/stream endpoints."""
+"""Owned browser sessions and capability-scoped stream endpoints."""
 
 from __future__ import annotations
 
@@ -7,15 +7,10 @@ import base64
 import contextlib
 import hmac
 import secrets
-import posixpath
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Literal
-from urllib.parse import urljoin, urlsplit, urlunsplit
 
-import httpx
-import websockets
 from fastapi import (
     APIRouter,
     Depends,
@@ -23,22 +18,12 @@ from fastapi import (
     Query,
     Request,
     WebSocket,
-    WebSocketDisconnect,
 )
-from fastapi.responses import Response, StreamingResponse
-from starlette.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from pydantic import BaseModel, Field, model_validator
 
 from open_terminal.dependencies import get_filesystem, verify_api_key
-from open_terminal.env import BROWSER_MODE
 from open_terminal.utils.fs import UserFS
-from .rewrite import (
-    proxy_path,
-    rewrite_css,
-    rewrite_html,
-    rewrite_javascript,
-    target_url,
-)
 
 router = APIRouter(prefix="/browser", tags=["browser"])
 
@@ -52,21 +37,12 @@ class Session:
     fs: UserFS
     url: str = ""
     title: str = ""
-    mode: str = "proxy"
     active: bool = False
     last_used: float = 0
     chrome: object | None = None
     touched: float = field(default_factory=time.monotonic)
     peers: set = field(default_factory=set)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-
-class BrowserCORSMiddleware(CORSMiddleware):
-    async def __call__(self, scope, receive, send):
-        if scope.get("path", "").startswith("/browser/view/"):
-            await self.app(scope, receive, send)
-        else:
-            await super().__call__(scope, receive, send)
 
 
 sessions: dict[str, Session] = {}
@@ -90,29 +66,6 @@ async def reap_idle():
         for session in list(sessions.values()):
             if time.monotonic() - session.touched > IDLE_TIMEOUT:
                 await remove(session)
-
-
-profiles: dict[str, httpx.AsyncClient] = {}
-HOP = {
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-}
-SKIP_RESPONSE = HOP | {
-    "content-encoding",
-    "content-length",
-    "content-security-policy",
-    "content-security-policy-report-only",
-    "x-frame-options",
-    "set-cookie",
-    "access-control-allow-origin",
-    "access-control-allow-credentials",
-}
 
 
 def owner(request):
@@ -148,15 +101,14 @@ def capability(sid, token):
 
 
 def payload(session):
-    from .chrome import find_browser
-
     return {
         "id": session.id,
         "token": session.token,
         "url": session.url,
         "title": session.title,
-        "mode": session.mode,
-        "chrome_available": BROWSER_MODE == "personal" or find_browser() is not None,
+        # Open WebUI picks the Browser view and its menu from these.
+        "mode": "chrome",
+        "chrome_available": True,
     }
 
 
@@ -167,12 +119,13 @@ class CreateSession(BaseModel):
 class UpdateSession(BaseModel):
     url: str | None = Field(default=None, max_length=16384)
     title: str | None = Field(default=None, max_length=512)
-    mode: str | None = None
     active: bool | None = None
     chat_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def valid_url(url):
+    from .chrome import target_url
+
     try:
         return target_url(url)
     except ValueError as exc:
@@ -198,11 +151,13 @@ async def create(
         fs,
         url=body.url,
     )
+    from .chrome import Chrome
+
+    try:
+        session.chrome = await Chrome.create(session)
+    except Exception as exc:
+        raise HTTPException(409, str(exc)) from exc
     sessions[session.id] = session
-    if session.owner not in profiles:
-        profiles[session.owner] = httpx.AsyncClient(
-            follow_redirects=False, timeout=httpx.Timeout(60, connect=10)
-        )
     return payload(session)
 
 
@@ -214,8 +169,6 @@ async def get_session(request: Request, sid: str):
 @router.patch("/sessions/{sid}", include_in_schema=False, dependencies=[Depends(verify_api_key)])
 async def update(request: Request, sid: str, body: UpdateSession):
     session = owned(request, sid)
-    if body.mode not in (None, "proxy", "chrome"):
-        raise HTTPException(400, "Invalid browser mode")
     if body.url:
         valid_url(body.url)
     async with session.lock:
@@ -237,18 +190,6 @@ async def update(request: Request, sid: str, body: UpdateSession):
             session.url = body.url
         if body.title is not None:
             session.title = body.title
-        if body.mode == "chrome" and session.chrome is None:
-            from .chrome import Chrome
-
-            try:
-                session.chrome = await Chrome.create(session)
-            except Exception as exc:
-                raise HTTPException(409, str(exc)) from exc
-        elif body.mode == "proxy" and session.chrome is not None:
-            await session.chrome.close()
-            session.chrome = None
-        if body.mode:
-            session.mode = body.mode
     return payload(session)
 
 
@@ -270,222 +211,9 @@ async def shutdown():
         return_exceptions=True,
     )
     sessions.clear()
-    await asyncio.gather(
-        *(p.aclose() for p in profiles.values()), return_exceptions=True
-    )
-    profiles.clear()
     from .chrome import shutdown_hosts
 
     await shutdown_hosts()
-
-
-def view_prefix(request, sid, token):
-    # Relative references survive both direct access and the WebUI relay unchanged.
-    return posixpath.relpath(
-        f"/browser/view/{sid}/{token}", posixpath.dirname(request.url.path)
-    )
-
-
-def response_headers(upstream):
-    return {
-        **{k: v for k, v in upstream.headers.items() if k.lower() not in SKIP_RESPONSE},
-        "access-control-allow-origin": "*",
-        "referrer-policy": "no-referrer",
-        "cache-control": "no-store",
-        # Keep remote pages isolated even when their URL is opened outside the iframe.
-        "content-security-policy": "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads",
-    }
-
-
-@router.get("/view/{sid}/{token}/runtime.js", include_in_schema=False)
-async def runtime(sid: str, token: str):
-    capability(sid, token)
-    return Response(
-        Path(__file__).with_name("runtime.js").read_text(),
-        media_type="application/javascript",
-        headers={"access-control-allow-origin": "*", "cache-control": "no-store"},
-    )
-
-
-@router.api_route(
-    "/view/{sid}/{token}/frame/{scheme}/{host}/{path:path}",
-    include_in_schema=False,
-    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
-)
-async def frame(
-    request: Request, sid: str, token: str, scheme: str, host: str, path: str
-):
-    session = capability(sid, token)
-    url = valid_url(
-        urlunsplit((scheme, host, "/" + path, str(request.query_params), ""))
-    )
-    prefix = view_prefix(request, sid, token)
-    if request.method == "OPTIONS" and request.headers.get(
-        "access-control-request-method"
-    ):
-        return Response(
-            headers={
-                "access-control-allow-origin": "*",
-                "access-control-allow-methods": "GET,POST,PUT,PATCH,DELETE,HEAD,OPTIONS",
-                "access-control-allow-headers": request.headers.get(
-                    "access-control-request-headers", ""
-                ),
-            }
-        )
-    headers = {
-        k: v
-        for k, v in request.headers.items()
-        if k.lower()
-        not in HOP
-        | {
-            "host",
-            "cookie",
-            "authorization",
-            "accept-encoding",
-            "content-length",
-            "origin",
-            "referer",
-        }
-        and not k.lower().startswith("x-")
-    }
-    headers["accept-encoding"] = "gzip, deflate"
-    if request.headers.get("origin"):
-        headers["origin"] = f"{scheme}://{host}"
-    client = profiles[session.owner]
-    body = request.stream() if request.headers.get("content-length") or request.headers.get("transfer-encoding") else None
-    try:
-        upstream = await client.send(
-            client.build_request(
-                request.method, url, headers=headers, content=body
-            ),
-            stream=True,
-        )
-    except httpx.HTTPError as exc:
-        raise HTTPException(502, "Cannot connect to this website") from exc
-    output_headers = response_headers(upstream)
-    if location := upstream.headers.get("location"):
-        output_headers["location"] = proxy_path(prefix, urljoin(url, location))
-    content_type = upstream.headers.get("content-type", "")
-    rewrite = any(
-        t in content_type
-        for t in ("text/html", "application/xhtml", "text/css", "javascript")
-    )
-    if rewrite:
-        try:
-            data = bytearray()
-            async for chunk in upstream.aiter_bytes():
-                data.extend(chunk)
-                if len(data) > 16 * 1024 * 1024:
-                    raise HTTPException(413, "Browser resource exceeds 16 MiB")
-            text = data.decode(upstream.encoding or "utf-8", errors="replace")
-            if "html" in content_type:
-                text = rewrite_html(text, url, prefix, url)
-            elif "css" in content_type:
-                text = rewrite_css(text, url, prefix)
-            else:
-                text = rewrite_javascript(text, url, prefix)
-            output_headers["content-type"] = (
-                content_type.split(";")[0] + "; charset=utf-8"
-            )
-            return Response(
-                text, status_code=upstream.status_code, headers=output_headers
-            )
-        finally:
-            await upstream.aclose()
-
-    async def stream():
-        try:
-            async for chunk in upstream.aiter_bytes():
-                yield chunk
-        finally:
-            await upstream.aclose()
-
-    return StreamingResponse(
-        stream(), status_code=upstream.status_code, headers=output_headers
-    )
-
-
-@router.websocket("/view/{sid}/{token}/ws")
-async def proxy_socket(ws: WebSocket, sid: str, token: str):
-    try:
-        session = capability(sid, token)
-    except HTTPException:
-        await ws.close(code=4004)
-        return
-    await ws.accept()
-    session.peers.add(ws)
-    tasks = []
-    try:
-        message = await asyncio.wait_for(ws.receive_json(), 10)
-        url = str(message.get("url", ""))
-        parsed = urlsplit(url)
-        if parsed.scheme not in ("ws", "wss"):
-            raise ValueError("Invalid WebSocket URL")
-        http_url = valid_url(
-            urlunsplit(
-                (
-                    "https" if parsed.scheme == "wss" else "http",
-                    parsed.netloc,
-                    parsed.path,
-                    parsed.query,
-                    "",
-                )
-            )
-        )
-        protocols = message.get("protocols") or []
-        if isinstance(protocols, str):
-            protocols = [protocols]
-        prepared = profiles[session.owner].build_request("GET", http_url)
-        headers = (
-            {"cookie": prepared.headers["cookie"]}
-            if "cookie" in prepared.headers
-            else None
-        )
-        async with websockets.connect(
-            url,
-            subprotocols=protocols,
-            additional_headers=headers,
-            max_size=16 * 1024 * 1024,
-        ) as upstream:
-            await ws.send_json({"type": "open", "protocol": upstream.subprotocol or ""})
-
-            async def send():
-                while True:
-                    msg = await ws.receive()
-                    if msg["type"] == "websocket.disconnect":
-                        return
-                    await upstream.send(
-                        msg.get("bytes")
-                        if msg.get("bytes") is not None
-                        else msg["text"]
-                    )
-
-            async def receive():
-                async for msg in upstream:
-                    await (
-                        ws.send_bytes(msg)
-                        if isinstance(msg, bytes)
-                        else ws.send_text(msg)
-                    )
-
-            tasks = [asyncio.create_task(send()), asyncio.create_task(receive())]
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-    except (
-        WebSocketDisconnect,
-        ValueError,
-        TimeoutError,
-        httpx.HTTPError,
-        websockets.WebSocketException,
-    ):
-        with contextlib.suppress(Exception):
-            await ws.close(code=1011)
-    finally:
-        session.peers.discard(ws)
-        with contextlib.suppress(Exception):
-            await ws.close()
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @router.websocket("/view/{sid}/{token}/stream")
@@ -535,11 +263,6 @@ def current(request, session_id=None):
 async def browser_page(request, session_id=None):
     session = current(request, session_id)
     async with session.lock:
-        if session.mode != "chrome" or session.chrome is None:
-            raise HTTPException(
-                409,
-                "This Browser tab is in Proxy mode. Switch that tab to Chrome to control it.",
-            )
         chrome = session.chrome
         if chrome.detached or chrome.host.reader.done():
             raise HTTPException(409, "Chrome tab disconnected. Reopen this browser tab.")
@@ -570,7 +293,7 @@ async def image(chrome):
 )
 async def tabs(request: Request):
     """List this user's open browser tabs in this chat, including their session IDs,
-    URLs, titles, and modes. The selected tab is the active browser tab, or the
+    URLs, and titles. The selected tab is the active browser tab, or the
     last-used browser tab when hidden.
     """
     candidates = visible_sessions(request)
@@ -586,7 +309,6 @@ async def tabs(request: Request):
                 "session_id": s.id,
                 "url": s.url,
                 "title": s.title,
-                "mode": s.mode,
                 "active": s.active,
                 "selected": s.id == selected,
             }
