@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.19.3] - 2026-12-15
+
+### Added
+
+- Assistants can now open a website or start a terminal without asking you to open a tab first. With an updated Open WebUI, you can watch and interact with the same page or terminal beside the chat. You can also ask the assistant to show the machine's Desktop there.
+- If you have several terminals open, the assistant can check what's running in each one and send input to a specific terminal. It can also close a Browser tab or end a terminal session. Ending a session stops the programs running in it.
+
+### Changed
+
+- Browser tabs now open directly in Chrome or Chromium. Proxy mode has been removed. The slim, Alpine, and OpenShift Docker images no longer offer Browser tabs by default. The full, agents, and CUDA images already include Chromium.
+- The eight previous Browser, Terminal, and Desktop tools have been replaced by `manage_browser`, `manage_terminal`, and `manage_desktop`. If Open WebUI reports “Not Found” after upgrading, save the machine settings again or restart Open WebUI to refresh its tool list. Other apps that call the old tools need to switch to the new ones.
+
+### Fixed
+
+- Fixed a 10-second pause followed by an error when the assistant clicked, scrolled, or dragged on a Linux desktop with the pointer already in position. The assistant can now click the same spot twice without moving the pointer away first.
+
 ## [0.19.2] - 2026-12-14
 
 ### Changed
