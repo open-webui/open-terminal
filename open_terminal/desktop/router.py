@@ -527,9 +527,8 @@ async def perform_action(desktop, body):
         return
     button = str({"left": 1, "middle": 2, "right": 3}[body.button])
     if body.x is not None:
-        await desktop.run(
-            "xdotool", "mousemove", "--sync", str(body.x), str(body.y)
-        )
+        # --sync waits for the pointer to move, so it hangs when the pointer is already there.
+        await desktop.run("xdotool", "mousemove", str(body.x), str(body.y))
     if body.action in ("click", "double_click"):
         await desktop.run(
             "xdotool",
@@ -547,7 +546,6 @@ async def perform_action(desktop, body):
                 "mousedown",
                 button,
                 "mousemove",
-                "--sync",
                 str(body.to_x),
                 str(body.to_y),
             )
