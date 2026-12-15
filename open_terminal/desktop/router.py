@@ -467,23 +467,6 @@ async def connect(request: Request, fs: UserFS = Depends(get_filesystem)):
     }
 
 
-@router.get(
-    "/screenshot",
-    operation_id="desktop_screenshot",
-    summary="See the workspace desktop",
-    dependencies=[Depends(verify_api_key)],
-)
-async def screenshot(request: Request, fs: UserFS = Depends(get_filesystem)):
-    """Return an image of the same desktop the user sees. Starts it if needed.
-    Coordinates are pixels in the returned image. Inspect before interacting.
-    Host mode shares the logged-in user's screen across workspaces.
-    Virtual mode uses a separate Linux desktop.
-    """
-    desktop = await get_desktop(request, fs)
-    async with desktop.actions:
-        return Response(await desktop.screenshot(), media_type="image/png")
-
-
 ActionType = Literal["click", "double_click", "move", "drag", "scroll", "type", "key"]
 
 
@@ -523,13 +506,14 @@ class Action(BaseModel):
         return self
 
 
-class ActionRequest(BaseModel):
+class ManageDesktopRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
-    actions: list[Action] = Field(
-        min_length=1,
+    method: Literal["screenshot", "update"]
+    actions: list[Action] | None = Field(
+        default=None,
         max_length=50,
-        description="Desktop actions to execute in order, with one final screenshot.",
+        description="1-50 desktop actions for update, run in order.",
     )
 
 
@@ -591,26 +575,29 @@ async def perform_action(desktop, body):
 
 
 @router.post(
-    "/action",
-    operation_id="desktop_action",
-    summary="Interact with the workspace desktop",
+    "/manage",
+    operation_id="manage_desktop",
+    summary="Use the workspace desktop",
     dependencies=[Depends(verify_api_key)],
 )
-async def action(
-    request: Request, body: ActionRequest, fs: UserFS = Depends(get_filesystem)
+async def manage_desktop(
+    request: Request, body: ManageDesktopRequest, fs: UserFS = Depends(get_filesystem)
 ):
-    """Batch known steps in one call; stop when you need a fresh observation.
-    Executes 1–50 actions in order and returns one final screenshot.
-    Each item can click, double-click, move, drag, scroll, type, or press a key.
-    Use desktop_screenshot first and work from that image's pixel coordinates.
-    Host mode shares the logged-in desktop. Type enters literal text.
-    Batches stop on failure and report completed_actions and failed_action_index
-    (zero-based, null if only the final screenshot failed). Completed actions are
-    not rolled back; the failed action may also have taken effect. Inspect the
-    desktop before retrying, and do not blindly replay the batch.
+    """Screenshot or update the same desktop the user sees. Starts it if needed.
+
+    screenshot returns an image of the desktop. Coordinates are pixels in that image. Take one before interacting.
+    update runs actions and returns one final screenshot. Each action can click, double-click, move, drag, scroll, type literal text or press a key. Batch known steps in one call; stop when you need a fresh observation.
+
+    Host mode shares the logged-in user's screen across workspaces. Virtual mode uses a separate Linux desktop.
+    A batch stops on failure and reports completed_actions and failed_action_index (zero-based, null if only the final screenshot failed). Completed actions are not rolled back, and the failed action may also have taken effect. Inspect the desktop before retrying, and do not blindly replay the batch.
     """
+    actions = body.actions or []
+    if body.method == "update" and not actions:
+        raise HTTPException(400, "Update requires actions")
     desktop = await get_desktop(request, fs)
-    actions = body.actions
+    if body.method == "screenshot":
+        async with desktop.actions:
+            return Response(await desktop.screenshot(), media_type="image/png")
     async with desktop.actions:
         # Reject invalid coordinates anywhere in the batch before sending input.
         for item in actions:

@@ -36,7 +36,7 @@ from open_terminal.agents import discovery as agent_discovery, sessions as agent
 from open_terminal.agents.router import router as agent_router
 from open_terminal import tunnel
 from open_terminal.dependencies import get_filesystem, matches_api_key, verify_api_key
-from open_terminal.env import API_KEY, BINARY_FILE_MIME_PREFIXES, BROWSER_MODE, CORS_ALLOWED_ORIGINS, ENABLE_BROWSER, ENABLE_DESKTOP, ENABLE_NOTEBOOKS, ENABLE_SYSTEM_PROMPT, ENABLE_TERMINAL, EXECUTE_DESCRIPTION, EXECUTE_TIMEOUT, FILE_BROWSER_ROOT, LOG_DIR, MAX_TERMINAL_SESSIONS, MULTI_USER, OPEN_TERMINAL_INFO, PROCESS_LOG_RETENTION, SESSION_CWD_TTL, SYSTEM_PROMPT, TERMINAL_TERM
+from open_terminal.env import API_KEY, BINARY_FILE_MIME_PREFIXES, CORS_ALLOWED_ORIGINS, ENABLE_BROWSER, ENABLE_DESKTOP, ENABLE_NOTEBOOKS, ENABLE_SYSTEM_PROMPT, ENABLE_TERMINAL, EXECUTE_DESCRIPTION, EXECUTE_TIMEOUT, FILE_BROWSER_ROOT, LOG_DIR, MAX_TERMINAL_SESSIONS, MULTI_USER, OPEN_TERMINAL_INFO, PROCESS_LOG_RETENTION, SESSION_CWD_TTL, SYSTEM_PROMPT, TERMINAL_TERM
 from open_terminal.env import sanitized_environ
 from open_terminal.utils.runner import PipeRunner, ProcessRunner, create_runner, read_pty, write_pty, PtyRunner, windows_command_shell
 from open_terminal.utils.fs import UserFS, FullFileResponse as FileResponse, TemporaryFileResponse, edit_patch, text_file_response, line_range_offsets
@@ -275,6 +275,18 @@ class InputRequest(BaseModel):
     input: str = Field(
         ...,
         description="Text to send to the process's stdin. Include newline characters as needed.",
+    )
+
+
+class ManageTerminalRequest(BaseModel):
+    method: Literal["view", "create", "update", "delete"]
+    session_id: str | None = Field(
+        None,
+        description="Terminal from view or create. Required for delete; otherwise defaults to the active terminal, or the last-used one when hidden. Not for create.",
+    )
+    input: str | None = Field(
+        None,
+        description="Literal text to send, for update. Include actual newlines to submit it.",
     )
 
 
@@ -526,7 +538,7 @@ async def get_config():
             "git": shutil.which("git") is not None,
             "events": True,
             "agents": bool(agent_sessions.PROVIDERS),
-            "browser": ENABLE_BROWSER and (BROWSER_MODE == "personal" or find_browser() is not None),
+            "browser": ENABLE_BROWSER and browser_available(),
             "desktop": ENABLE_DESKTOP and desktop_available(),
         },
     }
@@ -2476,14 +2488,25 @@ if ENABLE_TERMINAL:
         session["active"] = any(v["active"] for v in session["viewers"])
 
 
-    def _user_terminal(request: Request) -> dict:
-        sessions = [
-            session for session in reversed(_terminal_sessions.values())
+    def _user_terminals(request: Request) -> dict[str, dict]:
+        return {
+            session_id: session for session_id, session in _terminal_sessions.items()
             if _in_workspace(session, request) and _session_is_alive(session)
-        ]
+        }
+
+
+    def _user_terminal(request: Request, session_id: str | None = None) -> str:
+        sessions = _user_terminals(request)
+        if session_id:
+            if session_id in sessions:
+                return session_id
+            raise HTTPException(status_code=404, detail="Terminal not found")
         if sessions:
-            return max(sessions, key=lambda session: (session.get("active", False), session.get("last_active", 0)))
-        raise HTTPException(status_code=404, detail="No connected user shell")
+            return max(
+                reversed(sessions),
+                key=lambda sid: (sessions[sid].get("active", False), sessions[sid].get("last_active", 0)),
+            )
+        raise HTTPException(status_code=404, detail="No terminal is open in this chat. Open one with create.")
 
 
     async def _write_terminal(session: dict, data: bytes):
@@ -2494,27 +2517,57 @@ if ENABLE_TERMINAL:
                 await asyncio.to_thread(session["pty_process"].write, data.decode(errors="replace"))
 
 
-    @app.get("/api/terminals/user/output", operation_id="read_user_terminal", dependencies=[Depends(verify_api_key)])
-    async def read_user_terminal(request: Request):
-        """Read recent output from the user's active shell, or last-used shell when none is visible.
-        Inspect before sending input:
-        a foreground program may already be running. Does not create a shell."""
-        session = _user_terminal(request)
-        return {"output": bytes(session["output"]).decode(errors="replace")}
+    @app.post(
+        "/api/terminals/manage",
+        operation_id="manage_terminal",
+        summary="Use the terminals of this chat",
+        dependencies=[Depends(verify_api_key)],
+    )
+    async def manage_terminal(request: Request, body: ManageTerminalRequest):
+        """View, create, update or delete a terminal: an interactive shell shared with the user.
+        Use run_command for commands whose output only you need; use this when the user should see or share the shell.
 
+        view returns a terminal's recent output, plus every terminal open in this chat and the command it is running.
+        create opens a new shell and returns its session_id.
+        update sends input to the shell or its foreground program, without waiting for it to finish. View the terminal first: a program may already be running.
+        delete ends the shell and everything running in it.
+        """
+        if body.method == "create":
+            created = await create_terminal(request)
+            if isinstance(created, JSONResponse):
+                return created
+            # Later calls without a session_id mean the terminal just opened.
+            _terminal_sessions[created["id"]].update(active=True, last_active=time.monotonic_ns())
+            return {"session_id": created["id"]}
 
-    @app.post("/api/terminals/user/input", operation_id="send_user_terminal_input", dependencies=[Depends(verify_api_key)])
-    async def send_user_terminal_input(request: Request, body: InputRequest):
-        """Send literal text to the user's active shell, or last-used shell when none is visible.
-        Input goes to that shell or its foreground program.
-        Include actual newlines to submit input. Read the shell first. Sending input
-        does not wait for command completion and does not create a shell."""
-        session = _user_terminal(request)
-        try:
-            await _write_terminal(session, body.input.encode())
-        except (OSError, EOFError):
-            raise HTTPException(status_code=409, detail="User shell has disconnected")
-        return {"status": "ok"}
+        if body.method == "delete":
+            if not body.session_id:
+                raise HTTPException(status_code=400, detail="Delete requires the session_id of the terminal to end")
+            await _cleanup_session(_user_terminal(request, body.session_id))
+            return {"status": "deleted"}
+
+        if body.method == "update":
+            if not body.input:
+                raise HTTPException(status_code=400, detail="Update requires input")
+            session_id = _user_terminal(request, body.session_id)
+            try:
+                await _write_terminal(_terminal_sessions[session_id], body.input.encode())
+            except (OSError, EOFError):
+                raise HTTPException(status_code=409, detail="Terminal has disconnected")
+            return {"status": "ok", "session_id": session_id}
+
+        terminals = []
+        for session_id, session in _user_terminals(request).items():
+            current = await run_io(foreground_process, session["master_fd"]) if session["backend"] == "pty" else None
+            terminals.append({"session_id": session_id, "command": current["name"] if current else None})
+        if not terminals:
+            return {"terminals": []}
+        session_id = _user_terminal(request, body.session_id)
+        return {
+            "terminals": terminals,
+            "session_id": session_id,
+            "output": bytes(_terminal_sessions[session_id]["output"]).decode(errors="replace"),
+        }
 
 
     @app.get("/api/terminals", dependencies=[Depends(verify_api_key)], include_in_schema=False)
@@ -2873,9 +2926,9 @@ if ENABLE_NOTEBOOKS:
 
 # Browser tabs share the terminal's authenticated user and chat context.
 if ENABLE_BROWSER:
-    from open_terminal.browser.chrome import find_browser
+    from open_terminal.browser.chrome import available as browser_available
     from open_terminal.browser.router import router as browser_router
-    app.include_router(browser_router)
+    app.include_router(browser_router, include_in_schema=browser_available())
 
 if ENABLE_DESKTOP:
     from open_terminal.desktop.router import router as desktop_router, available as desktop_available

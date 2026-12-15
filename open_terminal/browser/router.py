@@ -15,7 +15,6 @@ from fastapi import (
     APIRouter,
     Depends,
     HTTPException,
-    Query,
     Request,
     WebSocket,
 )
@@ -253,7 +252,7 @@ def current(request, session_id=None):
     if not candidates:
         raise HTTPException(
             404,
-            "No Browser tab is open in this chat. Open a Browser tab from the + menu.",
+            "No Browser tab is open in this chat. Open one with create.",
         )
     selected = max(candidates, key=lambda s: (s.active, s.last_used, s.touched))
     return owned(request, selected.id)
@@ -288,70 +287,6 @@ async def image(chrome):
     return Response(base64.b64decode(result["data"]), media_type="image/png")
 
 
-@router.get(
-    "/tabs", operation_id="browser_tabs", summary="List the user's open Browser tabs", dependencies=[Depends(verify_api_key)]
-)
-async def tabs(request: Request):
-    """List this user's open browser tabs in this chat, including their session IDs,
-    URLs, and titles. The selected tab is the active browser tab, or the
-    last-used browser tab when hidden.
-    """
-    candidates = visible_sessions(request)
-    for session in candidates:
-        async with session.lock:
-            if session.chrome:
-                await session.chrome.state()
-    selected = current(request).id if candidates else None
-    return {
-        "current_session_id": selected,
-        "tabs": [
-            {
-                "session_id": s.id,
-                "url": s.url,
-                "title": s.title,
-                "active": s.active,
-                "selected": s.id == selected,
-            }
-            for s in candidates
-        ],
-    }
-
-
-@router.get(
-    "/snapshot",
-    operation_id="browser_snapshot",
-    dependencies=[Depends(verify_api_key)],
-    summary="Read the current Browser tab",
-)
-async def snapshot(
-    request: Request, session_id: str | None = Query(default=None, max_length=128)
-):
-    """Return the page's accessibility tree with text, roles, values, states, and
-    element refs such as @e1 for browser_action. Defaults to the active browser tab,
-    or the last-used browser tab when hidden. Accepts a session_id from browser_tabs.
-    """
-    async with browser_page(request, session_id) as chrome:
-        return await chrome.snapshot()
-
-
-@router.get(
-    "/screenshot",
-    operation_id="browser_screenshot",
-    dependencies=[Depends(verify_api_key)],
-    summary="Capture a Browser tab image",
-)
-async def screenshot(
-    request: Request, session_id: str | None = Query(default=None, max_length=128)
-):
-    """Return a PNG for visual inspection of layouts, canvas, and other page graphics.
-    Defaults to the active
-    browser tab, or the last-used browser tab when hidden. Accepts a session_id
-    from browser_tabs. Action coordinates are pixels in the returned image.
-    """
-    async with browser_page(request, session_id) as chrome:
-        return await image(chrome)
-
-
 ActionType = Literal[
     "navigate",
     "back",
@@ -373,7 +308,7 @@ class Action(BaseModel):
     action: ActionType
     ref: str | None = Field(
         default=None, pattern=r"^@?e[0-9]+$", max_length=64,
-        description="Element ref from browser_snapshot, e.g. @e1",
+        description="Element ref from view, e.g. @e1",
     )
     x: int | None = Field(default=None, ge=0, le=16384)
     y: int | None = Field(default=None, ge=0, le=16384)
@@ -412,14 +347,22 @@ class Action(BaseModel):
         return self
 
 
-class ActionRequest(BaseModel):
+class ManageBrowserRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
-    session_id: str | None = Field(default=None, max_length=128)
-    actions: list[Action] = Field(
-        min_length=1,
+    method: Literal["view", "screenshot", "create", "update", "delete"]
+    session_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Browser tab from view or create. Required for delete; otherwise defaults to the active tab, or the last-used tab when hidden. Not for create.",
+    )
+    url: str | None = Field(
+        default=None, max_length=16384, description="Page to open in the new tab, for create"
+    )
+    actions: list[Action] | None = Field(
+        default=None,
         max_length=50,
-        description="Actions to run in order in one tab, with one final accessibility snapshot.",
+        description="1-50 actions for update, run in order in one tab.",
     )
 
 
@@ -580,29 +523,8 @@ async def perform_action(chrome, body):
     await asyncio.sleep(0.1)
 
 
-@router.post(
-    "/action",
-    operation_id="browser_action",
-    dependencies=[Depends(verify_api_key)],
-    summary="Interact with the user's Browser tab",
-)
-async def action(request: Request, body: ActionRequest):
-    """Batch known steps in one call; stop when you need a fresh observation.
-    Executes 1–50 actions in one tab and returns one final accessibility snapshot.
-    Refs may expire after page changes.
-    Each item can navigate, click, drag, scroll, type, or press a key in the
-    existing Chrome browser tab using refs from browser_snapshot. Typing with a ref
-    replaces that input's contents; without a ref it types into the focused element.
-    Pixel coordinates from browser_screenshot are also supported for visual targets.
-    Defaults to the active tab, or the last-used browser tab when hidden. Set a
-    session_id from browser_tabs at the top level to target one tab for the batch.
-    Batches stop on failure and report completed_actions and failed_action_index
-    (zero-based, null if only the final snapshot failed). Completed actions are
-    not rolled back; the failed action may also have taken effect. Inspect the
-    page before retrying, and do not blindly replay the batch.
-    """
-    actions = body.actions
-    async with browser_page(request, body.session_id) as chrome:
+async def run_actions(request, session_id, actions):
+    async with browser_page(request, session_id) as chrome:
         # Reject invalid input anywhere in the batch before acting on the page.
         for item in actions:
             for x, y in ((item.x, item.y), (item.to_x, item.to_y)):
@@ -627,3 +549,65 @@ async def action(request: Request, body: ActionRequest):
                     "error": exc.detail if isinstance(exc, HTTPException) else str(exc),
                 },
             ) from exc
+
+
+@router.post(
+    "/manage",
+    operation_id="manage_browser",
+    dependencies=[Depends(verify_api_key)],
+    summary="Use the Browser tabs of this chat",
+)
+async def manage_browser(
+    request: Request, body: ManageBrowserRequest, fs: UserFS = Depends(get_filesystem)
+):
+    """View, screenshot, create, update or delete a Browser tab: a Chrome tab shared with the user.
+
+    view returns the page's accessibility tree with text, roles, values, states and element refs such as @e1, plus every tab open in this chat.
+    screenshot returns a PNG for layouts, canvas and other page graphics. Action coordinates are pixels in that image.
+    create opens a new tab, at url when given, and returns its session_id and page.
+    update runs actions in an existing tab and returns the page once they finish. Each action can navigate, click, drag, scroll, type or press a key. Batch known steps in one call; stop when you need a fresh observation.
+    delete closes the tab.
+
+    Refs may expire after page changes. Typing with a ref replaces that input's contents; without a ref it types into the focused element.
+    A batch stops on failure and reports completed_actions and failed_action_index (zero-based, null if only the final view failed). Completed actions are not rolled back, and the failed action may also have taken effect. View the page before retrying, and do not blindly replay the batch.
+    """
+    if body.method == "create":
+        session = sessions[(await create(request, CreateSession(url=body.url or ""), fs))["id"]]
+        # Later calls without a session_id mean the tab just opened.
+        await update(request, session.id, UpdateSession(active=True))
+        if session.chrome.navigation:
+            await session.chrome.navigation
+            await asyncio.sleep(0.1)
+        async with browser_page(request, session.id) as chrome:
+            page = await chrome.snapshot()
+            return {**page, "error": chrome.error} if chrome.error else page
+
+    if body.method == "delete":
+        if not body.session_id:
+            raise HTTPException(400, "Delete requires the session_id of the tab to close")
+        return await close(request, body.session_id)
+
+    if body.method == "update":
+        if not body.actions:
+            raise HTTPException(400, "Update requires actions")
+        return await run_actions(request, body.session_id, body.actions)
+
+    if body.method == "screenshot":
+        async with browser_page(request, body.session_id) as chrome:
+            return await image(chrome)
+
+    open_tabs = visible_sessions(request)
+    if not open_tabs:
+        return {"tabs": []}
+    async with browser_page(request, body.session_id) as chrome:
+        page = await chrome.snapshot()
+    for session in open_tabs:
+        with contextlib.suppress(RuntimeError):
+            await session.chrome.state()
+    return {
+        "tabs": [
+            {"session_id": s.id, "url": s.url, "title": s.title, "active": s.active}
+            for s in open_tabs
+        ],
+        **page,
+    }
