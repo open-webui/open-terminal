@@ -900,6 +900,24 @@ async def git_disconnect(http_request: Request, payload: GitAccountRequest, fs: 
     return await GitRepository(fs, payload.root, cwd).disconnect(payload.host)
 
 
+class GitIdentityRequest(BaseModel):
+    root: str = "."
+    name: str = ""
+    email: str = ""
+
+
+@app.get("/git/identity", dependencies=[Depends(verify_api_key)], include_in_schema=False)
+async def git_identity(http_request: Request, root: str = ".", fs: UserFS = Depends(get_filesystem)):
+    cwd = _get_session_cwd(http_request.headers.get("x-session-id"), fs)
+    return await GitRepository(fs, root, cwd).identity()
+
+
+@app.post("/git/identity", dependencies=[Depends(verify_api_key)], include_in_schema=False)
+async def git_set_identity(http_request: Request, payload: GitIdentityRequest, fs: UserFS = Depends(get_filesystem)):
+    cwd = _get_session_cwd(http_request.headers.get("x-session-id"), fs)
+    return await GitRepository(fs, payload.root, cwd).set_identity(payload.name, payload.email)
+
+
 class GitActionRequest(BaseModel):
     root: str = "."
     files: list[str] = Field(default_factory=list)

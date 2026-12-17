@@ -385,6 +385,32 @@ class GitRepository:
             await self.run("config", "--global", "--unset-all", f"credential.{forge['base']}.username", check=False)
         return {"message": ""}
 
+    async def identity(self):
+        """The name and email commits are made under. Until both are saved, the GitHub account's suggestion fills the gaps."""
+        values = [(await self.run("config", "--global", "--get", f"user.{key}", check=False))[1].strip() for key in ("name", "email")]
+        info = {"name": values[0], "email": values[1], "saved": all(values)}
+        if not info["saved"]:
+            try:
+                code, output, _ = await self.run("api", "user", "--hostname", "github.com", "--jq", '[.id, .login, .name // .login] | @tsv', program="gh", check=False)
+            except HTTPException:
+                code = 1
+            parts = output.strip().split("\t") if not code else []
+            if len(parts) == 3:
+                # GitHub's private address still links commits to the account.
+                info["name"] = info["name"] or parts[2]
+                info["email"] = info["email"] or f"{parts[0]}+{parts[1]}@users.noreply.github.com"
+        return info
+
+    async def set_identity(self, name, email):
+        name, email = name.strip(), email.strip()
+        if not name or not email:
+            raise HTTPException(400, "Enter a name and an email")
+        if any(char in value for value in (name, email) for char in "<>\n"):
+            raise HTTPException(400, "Names and emails can't contain <, > or line breaks")
+        await self.run("config", "--global", "user.name", name)
+        await self.run("config", "--global", "user.email", email)
+        return await self.identity()
+
     async def status(self):
         if not await self.detect():
             return {"is_repo": False, "branch": "", "files": [], "ahead": 0, "behind": 0}
