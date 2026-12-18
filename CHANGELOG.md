@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.19.4] - 2026-12-17
+
+### Added
+
+- File search can now show the newest edits first. With an updated Open WebUI, the Files section on a folder's Overview lists the ten most recently changed files in that folder and its subfolders. It shows where each file lives and skips hidden files and files Git ignores.
+- In an updated Open WebUI, go to the machine's **Settings → Git accounts → Commit as** to set the default name and email for new Git commits. If you're signed in to GitHub, empty fields suggest your GitHub name and a GitHub address that keeps your personal email private. Review the details and click **Save** to use them on that machine.
+
 ## [0.19.3] - 2026-12-15
 
 ### Added
