@@ -1,4 +1,7 @@
 import asyncio
+import contextlib
+import ctypes
+import ctypes.wintypes
 import json
 import os
 import shlex
@@ -204,6 +207,143 @@ class PtyRunner(ProcessRunner):
         return self._process.pid
 
 
+def _kill_pid_tree_taskkill(pid: int) -> None:
+    """Fallback Windows process-tree kill when Job Object assignment is unavailable."""
+    with contextlib.suppress(OSError):
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+            timeout=5,
+        )
+
+
+class _WindowsJobObject:
+    """Track and terminate a Windows process and all descendants."""
+
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    _JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    _PROCESS_SET_QUOTA = 0x0100
+    _PROCESS_TERMINATE = 0x0001
+    _SYNCHRONIZE = 0x00100000
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint64) for name in (
+            "ReadOperationCount",
+            "WriteOperationCount",
+            "OtherOperationCount",
+            "ReadTransferCount",
+            "WriteTransferCount",
+            "OtherTransferCount",
+        )]
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", ctypes.wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", ctypes.wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", ctypes.wintypes.DWORD),
+            ("SchedulingClass", ctypes.wintypes.DWORD),
+        ]
+
+    def __init__(self, handle: object):
+        self._handle: object | None = handle
+
+    @classmethod
+    def assign_pid(cls, pid: int) -> "_WindowsJobObject | None":
+        if os.name != "nt":
+            return None
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        try:
+            info = _WIN_JOB_EXTENDED_LIMIT_INFO()
+            info.BasicLimitInformation.LimitFlags = cls._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not kernel32.SetInformationJobObject(
+                job,
+                cls._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            ):
+                kernel32.CloseHandle(job)
+                return None
+
+            proc_handle = kernel32.OpenProcess(
+                cls._PROCESS_SET_QUOTA | cls._PROCESS_TERMINATE | cls._SYNCHRONIZE,
+                False,
+                pid,
+            )
+            if not proc_handle:
+                kernel32.CloseHandle(job)
+                return None
+            try:
+                if not kernel32.AssignProcessToJobObject(job, proc_handle):
+                    kernel32.CloseHandle(job)
+                    return None
+            finally:
+                kernel32.CloseHandle(proc_handle)
+            return cls(job)
+        except Exception:
+            kernel32.CloseHandle(job)
+            return None
+
+    def active_pid_count(self) -> int:
+        if self._handle is None or os.name != "nt":
+            return 0
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        buf = (ctypes.c_ubyte * 4096)()
+        ret_len = ctypes.wintypes.DWORD(0)
+        ok = kernel32.QueryInformationJobObject(
+            self._handle,
+            self._JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+            ctypes.byref(buf),
+            ctypes.sizeof(buf),
+            ctypes.byref(ret_len),
+        )
+        if not ok:
+            return 0
+        # Header: NumberOfAssignedProcesses (DWORD), NumberOfProcessIdsInList (DWORD)
+        return ctypes.c_uint32.from_buffer(buf, 0).value
+
+    def terminate_and_wait(self, timeout: float = 3.0) -> None:
+        if self._handle is None or os.name != "nt":
+            return
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.TerminateJobObject(self._handle, 1)
+        deadline = time.monotonic() + timeout
+        while self.active_pid_count() > 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.close()
+
+    def close(self) -> None:
+        if self._handle is not None and os.name == "nt":
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CloseHandle(self._handle)
+            self._handle = None
+
+
+if os.name == "nt":
+    class _WIN_JOB_EXTENDED_LIMIT_INFO(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _WindowsJobObject._JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _WindowsJobObject._IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+else:
+    _WIN_JOB_EXTENDED_LIMIT_INFO = None  # type: ignore[assignment,misc]
+
+
 class PipeRunner(ProcessRunner):
     """Spawn a command with stdin/stdout/stderr pipes (cross-platform fallback)."""
 
@@ -212,6 +352,7 @@ class PipeRunner(ProcessRunner):
         self._command = command
         self._cwd = cwd
         self._env = sanitized_environ(env)
+        self._win_job: _WindowsJobObject | None = None
 
     async def start(self) -> None:
         self._process = await asyncio.create_subprocess_shell(
@@ -223,6 +364,8 @@ class PipeRunner(ProcessRunner):
             cwd=self._cwd,
             env=self._env,
         )
+        if os.name == "nt":
+            self._win_job = _WindowsJobObject.assign_pid(self._process.pid)
 
     async def read_output(self, log_file) -> None:
         async def read_stream(stream, label):
@@ -251,8 +394,13 @@ class PipeRunner(ProcessRunner):
 
     async def kill(self, force: bool = False) -> None:
         if os.name == "nt":
+            if self._win_job is not None:
+                await asyncio.to_thread(self._win_job.terminate_and_wait, 3.0)
             if self._process.returncode is None:
-                self._process.kill() if force else self._process.terminate()
+                await asyncio.to_thread(_kill_pid_tree_taskkill, self._process.pid)
+                if self._process.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        self._process.kill()
             return
         sig = signal.SIGKILL if force else signal.SIGTERM
         try:
@@ -272,6 +420,8 @@ class PipeRunner(ProcessRunner):
                 pass
         await asyncio.gather(discard(self._process.stdout), discard(self._process.stderr))
         await self._process.wait()
+        if self._win_job is not None:
+            self._win_job.close()
         return self._process.returncode
 
     def close(self) -> None:
@@ -304,6 +454,7 @@ class WinPtyRunner(ProcessRunner):
         cmdline = f' /s /c "{command}"' if command else None
         pty.spawn(executable, cmdline=cmdline, cwd=cwd or os.getcwd(), env=env_block)
         self._pty = WinPtyProcess(pty)
+        self._win_job: _WindowsJobObject | None = _WindowsJobObject.assign_pid(self._pty.pid) if os.name == "nt" else None
 
     async def read_output(self, log_file) -> None:
         loop = asyncio.get_event_loop()
@@ -339,11 +490,18 @@ class WinPtyRunner(ProcessRunner):
         self._pty.write(data.decode(errors="replace"))
 
     async def kill(self, force: bool = False) -> None:
+        if os.name == "nt":
+            if self._win_job is not None:
+                await asyncio.to_thread(self._win_job.terminate_and_wait, 3.0)
+            else:
+                await asyncio.to_thread(_kill_pid_tree_taskkill, self._pty.pid)
         self._pty.terminate(force=force)
 
     async def wait(self) -> int:
         while self._pty.isalive():
             await asyncio.sleep(0.1)
+        if self._win_job is not None:
+            self._win_job.close()
         return self._pty.exitstatus or 0
 
     def close(self) -> None:
