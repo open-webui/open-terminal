@@ -383,7 +383,7 @@ async def get_host(session):
             "os.dup2(0,3); os.dup2(1,4); lease=lock_profile(sys.argv[1]); "
             "os.execv(sys.argv[2],sys.argv[2:])"
         )
-        command = [sys.executable, "-c", shim, profile, *args]
+        command = [sys.executable, "-P", "-c", shim, profile, *args]
         kwargs = {}
         if session.fs.username and not display:
             import pwd

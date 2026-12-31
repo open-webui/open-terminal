@@ -1003,7 +1003,7 @@ async def read_file(
         os.close(fd)
         try:
             result = json.loads(await run_worker(
-                [sys.executable, "-m", "open_terminal.utils.documents"],
+                [sys.executable, "-P", "-m", "open_terminal.utils.documents"],
                 json.dumps({"path": target, "output": extracted_path}).encode(),
                 request=http_request, timeout=None,
             ))

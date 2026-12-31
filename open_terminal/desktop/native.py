@@ -198,7 +198,7 @@ class NativeDesktop:
         """A process that writes raw BGRX frames, only when the screen changes."""
         size = (str(self.width), str(self.height))
         if sys.platform == "darwin":
-            return (sys.executable, "-u", "-m", "open_terminal.desktop.screen", *size, "60")
+            return (sys.executable, "-P", "-u", "-m", "open_terminal.desktop.screen", *size, "60")
         # Desktop Duplication numbers displays itself, so use it only when there is one.
         if sys.platform == "win32" and shutil.which("ffmpeg") and ctypes.windll.user32.GetSystemMetrics(80) == 1:
             return (

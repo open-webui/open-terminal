@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import time
 
 from fastapi import HTTPException, Request
@@ -13,8 +14,9 @@ catalogs: dict[tuple, tuple[float, dict]] = {}
 refreshes: dict[tuple, asyncio.Task] = {}
 
 
-async def probe(provider, fs, cwd=None):
+async def probe(provider, fs):
     """Probe the installed CLI's native protocol as the terminal's OS user."""
+    cwd = None if fs.username else os.path.expanduser("~")
     process, cwd = await sessions.spawn(
         provider, fs, sessions.Start(request_id="discovery", cwd=cwd)
     )
@@ -54,17 +56,15 @@ async def probe(provider, fs, cwd=None):
         await asyncio.gather(stderr, return_exceptions=True)
 
 
-async def discover(
-    request: Request, cwd: str | None = None, provider: str | None = None
-):
+async def discover(request: Request, provider: str | None = None):
     if provider is not None and provider not in sessions.PROVIDERS:
         raise HTTPException(400, "Unknown agent provider")
     fs = get_filesystem(request)
-    scope = (request.headers.get("x-user-id", "single"), fs.home, cwd)
+    scope = (request.headers.get("x-user-id", "single"), fs.home)
 
     async def detect(provider, name):
         try:
-            models = await probe(provider, fs, cwd)
+            models = await probe(provider, fs)
             # Claude aliases can resolve to the same model (as in Computer's discovery).
             models = list({model["id"]: model for model in models}.values())
             return {"id": provider, "name": name, "models": models, "available": True}

@@ -210,12 +210,12 @@ fix_home
 # Export env vars for the app user (since we're running as root, these
 # won't be inherited automatically).
 export HOME="/home/user"
-export PATH="/home/user/.local/bin:${PATH}"
+USER_PATH="/home/user/.local/bin:${PATH}"
 
 # Call setup outside a conditional so failures stop startup under set -e.
 if [ "${OPEN_TERMINAL_ALLOWED_DOMAINS+set}" = "set" ]; then
     setup_egress_firewall
-    exec capsh --drop=cap_net_admin --user=user -- -c 'exec open-terminal "$@"' -- "$@"
+    exec capsh --drop=cap_net_admin --user=user -- -c 'exec "$@"' -- env PATH="$USER_PATH" open-terminal "$@"
 else
-    drop_to_user open-terminal "$@"
+    drop_to_user env PATH="$USER_PATH" open-terminal "$@"
 fi

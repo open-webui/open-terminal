@@ -92,7 +92,7 @@ class GitRepository:
         if program == "gh":
             command = ["gh", *args]
         elif program == "line-stats":
-            command = [sys.executable, "-m", "open_terminal.utils.git"]
+            command = [sys.executable, "-P", "-m", "open_terminal.utils.git"]
         options = {}
         if self.fs.username:
             if hasattr(os, "getuid") and os.getuid() == 0:
