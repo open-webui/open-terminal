@@ -218,7 +218,7 @@ async def run_comparison(request, payload, fs, cwd=None):
         except PermissionError as exc:
             raise HTTPException(403, f"{Path(path).name}: Access denied.") from exc
         paths.append(target)
-    command = [sys.executable, "-m", "open_terminal.utils.file_compare"]
+    command = [sys.executable, "-P", "-m", "open_terminal.utils.file_compare"]
     process_options = {}
     if fs.username:
         if hasattr(os, "getuid") and os.getuid() == 0:

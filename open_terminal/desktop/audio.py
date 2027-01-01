@@ -208,7 +208,7 @@ class HostAudio(DesktopAudio):
             return ["-f", "pulse", "-sample_rate", "48000", "-channels", "2",
                     "-fragment_size", "3840", "-i", await self.monitor()], None
         capture = await self.desktop.spawn(
-            sys.executable, "-u", "-m", "open_terminal.desktop.audio",
+            sys.executable, "-P", "-u", "-m", "open_terminal.desktop.audio",
             stdout=asyncio.subprocess.PIPE,
         )
         return ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"], capture

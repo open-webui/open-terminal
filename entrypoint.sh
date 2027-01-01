@@ -25,6 +25,9 @@ file_env() {
 
 file_env 'OPEN_TERMINAL_API_KEY'
 
+USER_PATH="$PATH"
+PATH="${PATH//\/home\/user\/.local\/bin:/}"
+
 # Fix permissions of the home directory if the user doesn't own it
 # Find out who owns /home/user
 OWNER=$(stat -c '%U' /home/user 2>/dev/null || echo "user")
@@ -178,7 +181,7 @@ if [ "${OPEN_TERMINAL_ALLOWED_DOMAINS+set}" = "set" ]; then
     sudo ip6tables -A OUTPUT -j DROP
 
     echo "Egress firewall active — dropping CAP_NET_ADMIN permanently"
-    exec sudo -E PATH="$PATH" capsh --drop=cap_net_admin --user=user -- -c 'exec open-terminal "$@"' -- "$@"
+    exec sudo -E PATH="$USER_PATH" capsh --drop=cap_net_admin --user=user -- -c 'exec open-terminal "$@"' -- "$@"
 fi
 
-exec open-terminal "$@"
+exec env PATH="$USER_PATH" open-terminal "$@"
