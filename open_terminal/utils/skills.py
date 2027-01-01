@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+import re
 
 from open_terminal.utils.fs import UserFS
 
 MAX_SKILL_RESOURCE_DEPTH = 4
 MAX_SKILL_RESOURCE_FILES = 50
+
+_BLOCK_SCALAR_HEADER_RE = re.compile(r"^([>|])(?:[+-]?[1-9]?|[1-9][+-]?)(?:\s+#.*)?$")
 
 
 def join_skill_path(base: str, child: str) -> str:
@@ -34,13 +37,37 @@ def parse_skill_frontmatter(text: str) -> tuple[dict[str, str], str]:
         key, value = line.split(":", 1)
         key = key.strip()
         value = value.strip()
-        if value in {">", "|"}:
-            block = []
+        block_match = _BLOCK_SCALAR_HEADER_RE.match(value)
+        if block_match:
+            style = block_match.group(1)
+            block: list[str] = []
             idx += 1
-            while idx < len(lines) and (lines[idx].startswith(" ") or lines[idx].startswith("\t")):
-                block.append(lines[idx].strip())
-                idx += 1
-            frontmatter[key] = "\n".join(block) if value == "|" else " ".join(block)
+            while idx < len(lines):
+                current = lines[idx]
+                if current.startswith((" ", "\t")):
+                    block.append(current.strip())
+                    idx += 1
+                elif not current.strip():
+                    lookahead = idx + 1
+                    while lookahead < len(lines) and not lines[lookahead].strip():
+                        lookahead += 1
+                    if lookahead < len(lines) and lines[lookahead].startswith(
+                        (" ", "\t")
+                    ):
+                        block.extend([""] * (lookahead - idx))
+                        idx = lookahead
+                    else:
+                        break
+                else:
+                    break
+            if style == "|":
+                frontmatter[key] = "\n".join(block)
+            else:
+                paragraphs = [
+                    " ".join(part for part in para.split("\n") if part)
+                    for para in "\n".join(block).split("\n\n")
+                ]
+                frontmatter[key] = "\n".join(paragraphs)
             continue
         frontmatter[key] = value.strip("\"'")
         idx += 1
@@ -54,7 +81,10 @@ async def list_skill_resources(fs: UserFS, skill_dir: str) -> list[str]:
     resources: list[str] = []
 
     async def walk(directory: str, prefix: str = "", depth: int = 0):
-        if depth >= MAX_SKILL_RESOURCE_DEPTH or len(resources) >= MAX_SKILL_RESOURCE_FILES:
+        if (
+            depth >= MAX_SKILL_RESOURCE_DEPTH
+            or len(resources) >= MAX_SKILL_RESOURCE_FILES
+        ):
             return
         for entry in await fs.listdir(directory):
             if len(resources) >= MAX_SKILL_RESOURCE_FILES:
