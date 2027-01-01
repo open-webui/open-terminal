@@ -1,14 +1,22 @@
 """Filesystem and port subscriptions for the shared events endpoint."""
 
 import asyncio
+import ctypes
+import errno
 import os
+import select
 import shutil
+import struct
+import subprocess
+import sys
 import threading
+import time
 
 import anyio
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 import watchfiles
 
+from open_terminal.env import sanitized_environ
 from open_terminal.utils.git import GitRepository
 
 
@@ -25,6 +33,95 @@ async def watch_paths(fs, path, cwd):
     # Outside a repository only a new .git matters, and a recursive watch of a tree such as /
     # walks all of it on the event loop.
     return sorted(paths), recursive
+
+
+IN_MODIFY = 0x2
+IN_ATTRIB = 0x4
+IN_MOVED_FROM = 0x40
+IN_MOVED_TO = 0x80
+IN_CREATE = 0x100
+IN_DELETE = 0x200
+IN_MOVE_SELF = 0x800
+IN_Q_OVERFLOW = 0x4000
+IN_IGNORED = 0x8000
+IN_ONLYDIR = 0x1000000
+IN_DONT_FOLLOW = 0x2000000
+IN_ISDIR = 0x40000000
+
+
+def _watch_folders(paths: tuple[str, ...], stop: threading.Event):
+    """Yield once every folder in the paths is watched and after each change, without following links."""
+    libc = ctypes.PyDLL(None, use_errno=True)
+    inotify = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    if inotify < 0:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    mask = IN_MODIFY | IN_ATTRIB | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_MOVE_SELF
+    mask |= IN_ONLYDIR | IN_DONT_FOLLOW
+    roots = [os.fsencode(os.path.realpath(path)) for path in paths]
+    folders: dict[int, bytes] = {}
+
+    def add(waiting: list[bytes], is_start: bool = False):
+        while waiting and not stop.is_set():
+            for folder in waiting:
+                watch = libc.inotify_add_watch(inotify, folder, mask)
+                if watch >= 0:
+                    folders[watch] = folder
+                elif is_start and (folder in roots or ctypes.get_errno() == errno.ENOSPC):
+                    raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+            # A busy server would slow down a search in Python
+            listing = subprocess.run(
+                ["xargs", "-0", "sh", "-c", 'find "$@" -mindepth 1 -maxdepth 1 -type d -print0', "sh"],
+                input=b"\0".join(waiting), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=sanitized_environ(),
+            )
+            waiting = listing.stdout.split(b"\0")[:-1]
+
+    try:
+        add(roots, is_start=True)
+        yield True
+        poll = select.poll()
+        poll.register(inotify, select.POLLIN)
+        while not stop.is_set():
+            deadline = time.monotonic() + 0.25
+            has_changes = False
+            added, moved_away = [], []
+            while poll.poll(50) and time.monotonic() < deadline:
+                has_changes = True
+                events = os.read(inotify, 65536)
+                position = 0
+                while position < len(events):
+                    watch, event, _, length = struct.unpack_from("iIII", events, position)
+                    name = events[position + 16 : position + 16 + length].rstrip(b"\0")
+                    position += 16 + length
+                    if event & IN_Q_OVERFLOW:
+                        added += roots
+                    elif event & IN_IGNORED:
+                        folders.pop(watch, None)
+                    elif event & IN_ISDIR and watch in folders:
+                        folder = os.path.join(folders[watch], name)
+                        if event & IN_MOVED_FROM:
+                            moved_away.append(folder + b"/")
+                        elif event & (IN_MOVED_TO | IN_CREATE):
+                            added.append(folder)
+            if moved_away:
+                prefixes = tuple(moved_away)
+                for watch, folder in list(folders.items()):
+                    if (folder + b"/").startswith(prefixes):
+                        libc.inotify_rm_watch(inotify, watch)
+                        del folders[watch]
+            real_roots = [(root, os.path.realpath(root)) for root in roots]
+            own_folders = []
+            for folder in added:
+                # A folder on the way can be a link by now, or gone
+                real_path = ctypes.create_string_buffer(4096)
+                libc.realpath(folder, real_path)
+                if any(real_path.value == real_root + folder.removeprefix(root) for root, real_root in real_roots):
+                    own_folders.append(folder)
+            add(own_folders)
+            if has_changes:
+                yield True
+                stop.wait(0.2)
+    finally:
+        os.close(inotify)
 
 
 class _FSWatcher:
@@ -47,11 +144,16 @@ class _FSWatcher:
         try:
             # The first yield happens after the native watcher is installed. Refreshing
             # then closes the race between the initial status request and subscribing.
-            for changes in watchfiles.watch(
-                *paths, watch_filter=None, debounce=250, step=50,
-                force_polling=False, yield_on_timeout=True, rust_timeout=1000,
-                stop_event=self.stop, recursive=recursive,
-            ):
+            if recursive and sys.platform == "linux":
+                # watchfiles follows links and blocks the server while it starts
+                watch = _watch_folders(paths, self.stop)
+            else:
+                watch = watchfiles.watch(
+                    *paths, watch_filter=None, debounce=250, step=50,
+                    force_polling=False, yield_on_timeout=True, rust_timeout=1000,
+                    stop_event=self.stop, recursive=recursive,
+                )
+            for changes in watch:
                 self.loop.call_soon_threadsafe(self._notify, changes)
         except (OSError, RuntimeError) as exc:
             if not self.loop.is_closed():
