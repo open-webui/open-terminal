@@ -82,9 +82,10 @@ class Gitea:
         return [{**status, "target_url": urljoin(f"{self.base}/", status["target_url"]) if status.get("target_url") else ""} for status in statuses]
 
     async def head(self, number):
-        """The pull request's branch, and the ref Gitea keeps for its head."""
+        """The branch to check the pull request out into, and the ref Gitea keeps for its head."""
         pr = await self.request("GET", f"{self.repo}/pulls/{number}")
-        return pr["head"]["ref"], f"pull/{number}/head"
+        branch = pr["head"]["ref"] if pr["head"]["repo_id"] == pr["base"]["repo_id"] else f"pull/{number}"
+        return branch, f"pull/{number}/head"
 
     @staticmethod
     def pull(pr):
