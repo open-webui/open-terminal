@@ -47,7 +47,7 @@ def search_entries(fs, root, show_hidden=False, *, git_files_as_files=False):
     with tempfile.TemporaryFile() as output:
         try:
             result = subprocess.run(
-                ["git", "-C", root, "ls-files", "-co", "--exclude-standard", "-z", "--", "."],
+                ["git", "-c", "safe.bareRepository=explicit", "-C", root, "ls-files", "-co", "--exclude-standard", "-z", "--", "."],
                 stdout=output, stderr=subprocess.DEVNULL,
             )
         except OSError:

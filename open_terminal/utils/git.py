@@ -149,9 +149,9 @@ class GitRepository:
             await process.wait()
 
     async def detect(self):
-        code, output, error = await self.run("rev-parse", "--show-toplevel", check=False)
+        code, output, error = await self.run("-c", "safe.bareRepository=explicit", "rev-parse", "--show-toplevel", check=False)
         if code:
-            if "not a git repository" in error.lower():
+            if "not a git repository" in error.lower() or "safe.bareRepository" in error or "must be run in a work tree" in error:
                 return False
             raise HTTPException(400, error.strip() or "Git repository detection failed")
         self.root = self.checked_path(output.removesuffix("\n"))
@@ -221,6 +221,9 @@ class GitRepository:
     async def sign_in(self, host=""):
         """The host to sign in to: the one named, or else the one behind `origin`."""
         if host:
+            _, _, error = await self.run("-c", "safe.bareRepository=explicit", "rev-parse", "--git-dir", check=False)
+            if "safe.bareRepository" in error:
+                raise HTTPException(400, "Git accounts are not available while the working directory is a bare repository. Choose another working directory first")
             parsed = remote(host, bare=True)
             provider = parsed and await self.provider(parsed[0], parsed[1])
             if not provider:
