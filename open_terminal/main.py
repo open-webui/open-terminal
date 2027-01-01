@@ -16,6 +16,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -1684,6 +1685,13 @@ async def upload_file(
                 while chunk := await file.read(CHUNK_SIZE):
                     size += len(chunk)
                     await output.write(chunk)
+            if os.name != "nt":
+                try:
+                    file_stat = await asyncio.to_thread(os.lstat, path)
+                    if stat.S_ISREG(file_stat.st_mode):
+                        await asyncio.to_thread(os.chmod, temporary, file_stat.st_mode & 0o777)
+                except OSError:
+                    pass
             await fs._chown(temporary)
             await asyncio.to_thread(os.replace, temporary, path)
         finally:
