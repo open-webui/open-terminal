@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.19.5] - 2027-01-01
+
+### Changed
+
+- The agent model picker now uses settings from your home folder. If a chat or automation uses a model defined only in a project folder, choose another model or add it to your home settings.
+- On Linux, file lists in large repositories start updating sooner. If a symlink points outside the repository, click **Refresh** to see changes in that external folder.
+
+### Fixed
+
+- Commands such as `git log` and `git diff` now print long output through `/execute` without waiting for someone to quit a pager. Interactive terminals are unchanged.
+- Opening a bare repository or a `.git` folder no longer shows a “Git unavailable” error. Open WebUI treats both as ordinary folders.
+
 ## [0.19.4] - 2026-12-17
 
 ### Added
