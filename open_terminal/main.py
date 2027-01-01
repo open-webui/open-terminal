@@ -1950,6 +1950,8 @@ async def execute(
             # Lets windows opened by commands appear on the user's running desktop.
             env = {**desktop.command_env, **(env or {})}
 
+    # Commands run without a human reader, so skip pagers by default.
+    env = {"PAGER": "cat", "GIT_PAGER": "cat", **(env or {})}
     runner = await create_runner(request.command, cwd, env, run_as_user=fs.username)
 
     process_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
