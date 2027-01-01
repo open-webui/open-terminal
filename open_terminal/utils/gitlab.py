@@ -113,6 +113,7 @@ class GitLab:
             "isDraft": merge.get("draft", False),
             "author": user(merge.get("author")),
             "headRefName": merge["source_branch"],
+            "headRefOid": merge.get("sha") or "",
             "baseRefName": merge["target_branch"],
             "url": merge["web_url"],
             "body": merge.get("description") or "",
@@ -152,9 +153,9 @@ class GitLab:
                 params["search"] = search.strip()
             items = await self.request("GET", merges, params=params)
             return {"items": [self.merge(merge) for merge in items], "search": search.strip()}
-        if view == "diff":
-            return {"diff": await self.request("GET", f"{merges}/{number}/raw_diffs")}
         merge = await self.request("GET", f"{merges}/{number}")
+        if view == "diff":
+            return {"diff": await self.request("GET", f"{merges}/{number}/raw_diffs"), "headRefOid": merge.get("sha") or ""}
         jobs = await self.jobs(merge.get("head_pipeline"))
         if view == "checks":
             return {"items": [
@@ -196,7 +197,7 @@ class GitLab:
             ],
         }
 
-    async def pull_request_action(self, action, number=0, title="", body="", base="", head="", draft=False, method="squash"):
+    async def pull_request_action(self, action, number=0, title="", body="", base="", head="", draft=False, method="squash", head_oid: str = ""):
         merges = f"{self.project}/merge_requests"
         if action == "request-changes":
             raise HTTPException(400, "GitLab's API can't request changes. Leave a comment instead.")
@@ -215,12 +216,18 @@ class GitLab:
             await self.request("PUT", f"{merges}/{number}", json={"title": title[len(prefix):].lstrip()})
         elif action in ("comment", "review-comment"):
             await self.request("POST", f"{merges}/{number}/notes", json={"body": body})
-        elif action == "approve":
-            await self.request("POST", f"{merges}/{number}/approve")
-            if body.strip():
+        elif action in ("approve", "merge"):
+            try:
+                if action == "approve":
+                    await self.request("POST", f"{merges}/{number}/approve", json={"sha": head_oid} if head_oid else None)
+                else:
+                    await self.request("PUT", f"{merges}/{number}/merge", json={"squash": method == "squash", **({"sha": head_oid} if head_oid else {})})
+            except HTTPException as exc:
+                if head_oid and "sha does not match" in exc.detail.lower():
+                    raise HTTPException(409, "This pull request changed. Open the Code tab to review the latest commits first.") from exc
+                raise
+            if action == "approve" and body.strip():
                 await self.request("POST", f"{merges}/{number}/notes", json={"body": body})
-        elif action == "merge":
-            await self.request("PUT", f"{merges}/{number}/merge", json={"squash": method == "squash"})
         elif action == "update-branch":
             # GitLab updates a merge request's branch by rebasing it.
             await self.request("PUT", f"{merges}/{number}/rebase")

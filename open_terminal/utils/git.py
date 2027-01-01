@@ -589,7 +589,7 @@ class GitRepository:
         if forge and forge["provider"] != "github":
             async with await self.client(forge) as client:
                 return await client.pull_requests(view, number, state, search)
-        fields = "number,title,state,isDraft,author,headRefName,baseRefName,url,body,mergeable,reviewDecision"
+        fields = "number,title,state,isDraft,author,headRefName,headRefOid,baseRefName,url,body,mergeable,reviewDecision"
         if view == "list":
             args = ["pr", "list", "--state", state, "--limit", "50", "--json", fields + ",statusCheckRollup,updatedAt,labels"]
             if search.strip():
@@ -597,18 +597,26 @@ class GitRepository:
         elif view == "view":
             args = ["pr", "view", str(number), "--json", fields + ",comments,reviews,statusCheckRollup,reviewRequests,assignees,labels"]
         elif view == "diff":
-            args = ["pr", "diff", str(number), "--color=never"]
+            code, output, error = await self.run("pr", "view", str(number), "--json", "headRefOid", program="gh", check=False)
+            if code and 'Unknown JSON field: "headRefOid"' not in error:
+                raise HTTPException(400, error.strip() or output.strip() or "Git operation failed")
+            head_oid = "" if code else (json.loads(output).get("headRefOid") or "")
+            _, output, _ = await self.run("pr", "diff", str(number), "--color=never", program="gh")
+            return {"diff": output, "headRefOid": head_oid}
         else:
             code, output, error = await self.run("pr", "checks", str(number), "--json", "bucket,completedAt,description,event,link,name,startedAt,state,workflow", program="gh", check=False)
             if code not in (0, 1, 8):
                 raise HTTPException(400, error.strip() or "Cannot read checks")
             return {"items": json.loads(output) if output.strip() else []}
-        _, output, _ = await self.run(*args, program="gh")
+        code, output, error = await self.run(*args, program="gh", check=False)
+        if code and 'Unknown JSON field: "headRefOid"' in error:
+            args = [arg.replace(",headRefOid", "") for arg in args]
+            _, output, _ = await self.run(*args, program="gh")
+        elif code:
+            raise HTTPException(400, error.strip() or output.strip() or "Git operation failed")
         if view == "list":
             # `search` tells the client these items were already searched by GitHub.
             return {"items": json.loads(output), "search": search.strip()}
-        if view == "diff":
-            return {"diff": output}
         pull_request = json.loads(output)
         pull_request["reviewComments"] = await self.review_comments(pull_request["url"], number)
         return pull_request
@@ -634,9 +642,12 @@ class GitRepository:
             for comment in thread["comments"]["nodes"]
         ]
 
-    async def pull_request_action(self, action, number=0, title="", body="", base="", head="", draft=False, method="squash"):
+    async def pull_request_action(self, action, number=0, title="", body="", base="", head="", draft=False, method="squash", head_oid: str = ""):
         if not await self.detect():
             raise HTTPException(400, "Not a Git repository")
+        head_oid = head_oid.strip().lower()
+        if head_oid and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head_oid):
+            raise HTTPException(400, "Expected a commit hash")
         if action == "create":
             if not title.strip() or not base.strip() or not head.strip():
                 raise HTTPException(400, "Enter a title, base branch, and head branch")
@@ -665,7 +676,7 @@ class GitRepository:
         if forge and forge["provider"] != "github":
             async with await self.client(forge) as client:
                 if action != "checkout":
-                    return await client.pull_request_action(action, number, title, body, base, head, draft, method)
+                    return await client.pull_request_action(action, number, title, body, base, head, draft, method, head_oid)
                 branch, ref = await client.head(number)
             # A deleted head branch is reported as its ref.
             if branch.startswith(("refs/", "-")):
@@ -679,6 +690,18 @@ class GitRepository:
                 await self.run("switch", branch)
                 await self.run("merge", "--ff-only", "FETCH_HEAD")
             return {"message": ""}
+        if head_oid and action == "merge":
+            try:
+                _, output, _ = await self.run(*args, "--match-head-commit", head_oid, program="gh")
+            except HTTPException as exc:
+                if "head branch was modified" in exc.detail.lower():
+                    raise HTTPException(409, "This pull request changed. Open the Code tab to review the latest commits first.") from exc
+                raise
+            return {"message": output.strip()}
+        if head_oid and action == "approve":
+            _, output, _ = await self.run("pr", "view", str(number), "--json", "headRefOid", program="gh")
+            if (json.loads(output).get("headRefOid") or "").lower() != head_oid:
+                raise HTTPException(409, "This pull request changed. Open the Code tab to review the latest commits first.")
         _, output, _ = await self.run(*args, program="gh")
         return {"message": output.strip()}
 

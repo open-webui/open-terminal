@@ -839,6 +839,7 @@ class PullRequestAction(BaseModel):
     draft: bool = False
     strategy: str = "squash"
     event: str = "comment"
+    head_oid: str = ""
 
 
 @app.post("/git/pr/{action}", dependencies=[Depends(verify_api_key)], include_in_schema=False)
