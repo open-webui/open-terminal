@@ -95,6 +95,7 @@ class Gitea:
             "isDraft": pr.get("draft", False),
             "author": user(pr.get("user")),
             "headRefName": pr["head"]["ref"],
+            "headRefOid": pr["head"].get("sha") or "",
             "baseRefName": pr["base"]["ref"],
             "url": pr["html_url"],
             "body": pr.get("body") or "",
@@ -131,7 +132,7 @@ class Gitea:
                 found = await self.request("GET", f"{self.repo}/issues", params={"type": "pulls", "state": states, "q": search.strip(), "limit": 50})
                 items = [
                     {**self.issue(issue), "state": "MERGED" if meta.get("merged") else issue["state"].upper(), "isDraft": meta.get("draft", False),
-                     "headRefName": "", "baseRefName": "", "body": "", "mergeable": "UNKNOWN"}
+                     "headRefName": "", "headRefOid": "", "baseRefName": "", "body": "", "mergeable": "UNKNOWN"}
                     for issue in found for meta in [issue.get("pull_request") or {}]
                 ]
             else:
@@ -140,9 +141,9 @@ class Gitea:
             if state in ("closed", "merged"):
                 items = [item for item in items if (item["state"] == "MERGED") == (state == "merged")]
             return {"items": items, "search": search.strip()}
-        if view == "diff":
-            return {"diff": await self.request("GET", f"{self.repo}/pulls/{number}.diff")}
         pr = await self.request("GET", f"{self.repo}/pulls/{number}")
+        if view == "diff":
+            return {"diff": await self.request("GET", f"{self.repo}/pulls/{number}.diff"), "headRefOid": pr["head"].get("sha") or ""}
         statuses = await self.statuses(pr["head"]["sha"])
         if view == "checks":
             return {"items": [
@@ -188,7 +189,7 @@ class Gitea:
             ],
         }
 
-    async def pull_request_action(self, action, number=0, title="", body="", base="", head="", draft=False, method="squash"):
+    async def pull_request_action(self, action, number=0, title="", body="", base="", head="", draft=False, method="squash", head_oid: str = ""):
         pulls = f"{self.repo}/pulls"
         if action == "create":
             # Gitea marks a draft by its title prefix.
@@ -204,9 +205,20 @@ class Gitea:
         elif action == "comment":
             await self.request("POST", f"{self.repo}/issues/{number}/comments", json={"body": body})
         elif action in REVIEW_EVENTS:
-            await self.request("POST", f"{pulls}/{number}/reviews", json={"event": REVIEW_EVENTS[action], "body": body})
+            review = {"event": REVIEW_EVENTS[action], "body": body}
+            if action == "approve" and head_oid:
+                pr = await self.request("GET", f"{pulls}/{number}")
+                if (pr["head"].get("sha") or "").lower() != head_oid:
+                    raise HTTPException(409, "This pull request changed. Open the Code tab to review the latest commits first.")
+                review["commit_id"] = head_oid
+            await self.request("POST", f"{pulls}/{number}/reviews", json=review)
         elif action == "merge":
-            await self.request("POST", f"{pulls}/{number}/merge", json={"do": method})
+            try:
+                await self.request("POST", f"{pulls}/{number}/merge", json={"do": method, **({"head_commit_id": head_oid} if head_oid else {})})
+            except HTTPException as exc:
+                if head_oid and "head out of date" in exc.detail.lower():
+                    raise HTTPException(409, "This pull request changed. Open the Code tab to review the latest commits first.") from exc
+                raise
         elif action == "update-branch":
             await self.request("POST", f"{pulls}/{number}/update", params={"style": "merge"})
         return {"message": ""}
