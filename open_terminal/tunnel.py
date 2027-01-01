@@ -88,9 +88,9 @@ def install_skill(home, username=None):
         account = pwd.getpwnam(username)
     for folder in SKILL_DIRS:
         link = Path(home) / folder / "owui"
-        if link.exists() or link.is_symlink():
-            continue
         try:
+            if link.exists() or link.is_symlink():
+                continue
             created = [p for p in reversed(link.parents) if not p.exists()]
             link.parent.mkdir(parents=True, exist_ok=True)
             link.symlink_to(SKILL, target_is_directory=True)
