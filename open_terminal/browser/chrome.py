@@ -459,6 +459,7 @@ class Chrome:
         self.navigation = None
         self.error = ""
         self.vnc_peer = None
+        self.view_only: bool = False
         self.acks = set()
         self.refs = {}
         self.detached = False
@@ -651,7 +652,14 @@ class Chrome:
             "canGoBack": index > 0,
             "canGoForward": index < len(entries) - 1,
             "transport": "vnc" if self.host.display else "frames",
+            "viewOnly": self.view_only,
         }
+
+    async def set_view_only(self, view_only: bool) -> None:
+        self.view_only = view_only
+        if self.peer:
+            with contextlib.suppress(WebSocketDisconnect, RuntimeError, OSError):
+                await self.peer.send_json({"type": "viewOnly", "viewOnly": view_only})
 
     async def set_viewport(self):
         await self.send(
