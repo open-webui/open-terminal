@@ -173,6 +173,7 @@ class Host:
         self.sequence = 0
         self.pending = {}
         self.handlers = {}
+        self.close_tasks: set[asyncio.Task] = set()
         self.stderr = b""
         self.stderr_reader = asyncio.create_task(self.read_stderr())
         self.reader = asyncio.create_task(self.read())
@@ -203,6 +204,19 @@ class Host:
                 elif message.get("method") == "Target.detachedFromTarget":
                     if handler := self.handlers.get(message.get("params", {}).get("sessionId")):
                         handler("Inspector.detached", {"reason": "Chrome tab detached"})
+                elif message.get("method") == "Target.targetCreated" and self.process is not None:
+                    target_info = message.get("params", {}).get("targetInfo", {})
+                    target = target_info.get("targetId")
+                    if target_info.get("type") == "page" and target_info.get("openerId") and target:
+                        task = asyncio.create_task(self.send("Target.closeTarget", {"targetId": target}))
+                        self.close_tasks.add(task)
+
+                        def done(close_task: asyncio.Task) -> None:
+                            self.close_tasks.discard(close_task)
+                            if not close_task.cancelled():
+                                close_task.exception()
+
+                        task.add_done_callback(done)
                 elif handler := self.handlers.get(message.get("sessionId")):
                     # Handlers never wait on CDP, so its reader remains available for responses.
                     handler(message.get("method"), message.get("params", {}))
@@ -468,6 +482,8 @@ class Chrome:
     @classmethod
     async def create(cls, session):
         host = await get_host(session)
+        if host.process is not None:
+            await host.send("Target.setDiscoverTargets", {"discover": True})
         chrome = None
         target = (
             await host.send(
@@ -495,6 +511,19 @@ class Chrome:
                 window.open = url => { if (url) location.assign(url); return null; };
                 addEventListener('click', e => {const a=e.target.closest?.('a[target]');
                   if(a && a.target !== '_self'){e.preventDefault(); location.assign(a.href);}},true);
+                { const retargetNewWindow = (element, attribute) => {
+                  const target = Element.prototype.getAttribute.call(element, attribute) || document.querySelector('base[target]')?.getAttribute('target');
+                  if (!target || /^_(self|parent|top)$/i.test(target)) return;
+                  if (!/^_blank$/i.test(target)) for (const frames = [window.top], frameSelector = `iframe[name="${CSS.escape(target)}"],frame[name="${CSS.escape(target)}"]`; frames.length; ) {
+                    const frame = frames.pop();
+                    try { if (frame.name === target || frame.document.querySelector(frameSelector)) return; } catch {}
+                    for (let i = 0; i < frame.length; i++) frames.push(frame[i]);
+                  }
+                  Element.prototype.setAttribute.call(element, attribute, '_self');
+                };
+                addEventListener('click', event => { const link = event.target.closest?.('a[href]:not([target]),area[href]:not([target])'); if (link) retargetNewWindow(link, 'target'); }, true);
+                addEventListener('submit', event => { if (event.submitter?.hasAttribute('formtarget')) retargetNewWindow(event.submitter, 'formtarget'); else if (event.target instanceof HTMLFormElement) retargetNewWindow(event.target, 'target'); }, true);
+                const nativeSubmit = HTMLFormElement.prototype.submit; HTMLFormElement.prototype.submit = function() { retargetNewWindow(this, 'target'); nativeSubmit.call(this); }; }
             """
                 },
             )
@@ -622,8 +651,14 @@ class Chrome:
             "Page.loadEventFired",
             "Page.frameResized",
         ):
-            if method == "Page.frameNavigated" and not params.get("frame", {}).get("parentId"):
+            url = None
+            if method == "Page.frameNavigated" and (frame := params.get("frame")) and not frame.get("parentId"):
                 self.refs.clear()
+                url = frame.get("unreachableUrl") or (frame.get("url", "") + frame.get("urlFragment", ""))
+            elif method == "Page.navigatedWithinDocument" and params.get("frameId") == self.target:
+                url = params.get("url", "")
+            if url is not None:
+                self.session.url = url[:16384] if url.startswith(("http://", "https://")) else "about:blank"
             if method == "Page.loadEventFired":
                 self.error = ""
                 self.capture_changed = True
@@ -639,9 +674,6 @@ class Chrome:
             raise
         entries, index = history["entries"], history["currentIndex"]
         entry = entries[index] if entries else {}
-        url = entry.get("url", "")
-        if url.startswith(("http://", "https://")):
-            self.session.url = url
         self.session.title = entry.get("title", "")
         return {
             "type": "state",

@@ -116,7 +116,6 @@ class CreateSession(BaseModel):
 
 
 class UpdateSession(BaseModel):
-    url: str | None = Field(default=None, max_length=16384)
     title: str | None = Field(default=None, max_length=512)
     active: bool | None = None
     chat_id: str | None = Field(default=None, min_length=1, max_length=128)
@@ -140,7 +139,9 @@ async def create(
         reaper = asyncio.create_task(reap_idle())
     if sum(s.owner == owner(request) for s in sessions.values()) >= 16:
         raise HTTPException(409, "Close a browser tab before opening another")
-    if body.url:
+    if body.url == "about:blank":
+        body.url = ""
+    elif body.url:
         valid_url(body.url)
     session = Session(
         secrets.token_hex(16),
@@ -168,8 +169,6 @@ async def get_session(request: Request, sid: str):
 @router.patch("/sessions/{sid}", include_in_schema=False, dependencies=[Depends(verify_api_key)])
 async def update(request: Request, sid: str, body: UpdateSession):
     session = owned(request, sid)
-    if body.url:
-        valid_url(body.url)
     async with session.lock:
         if body.chat_id is not None:
             if session.chat and session.chat != body.chat_id:
@@ -185,8 +184,6 @@ async def update(request: Request, sid: str, body: UpdateSession):
                         session.chat,
                     ):
                         other.active = False
-        if body.url is not None:
-            session.url = body.url
         if body.title is not None:
             session.title = body.title
     return payload(session)
@@ -572,6 +569,8 @@ async def manage_browser(
     A batch stops on failure and reports completed_actions and failed_action_index (zero-based, null if only the final view failed). Completed actions are not rolled back, and the failed action may also have taken effect. View the page before retrying, and do not blindly replay the batch.
     """
     if body.method == "create":
+        if body.url:
+            valid_url(body.url)
         session = sessions[(await create(request, CreateSession(url=body.url or ""), fs))["id"]]
         # Later calls without a session_id mean the tab just opened.
         await update(request, session.id, UpdateSession(active=True))
