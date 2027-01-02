@@ -679,6 +679,12 @@ class GitRepository:
                 await self.run("switch", branch)
                 await self.run("merge", "--ff-only", "FETCH_HEAD")
             return {"message": ""}
+        if action == "checkout":
+            _, output, _ = await self.run("pr", "view", str(number), "--json", "isCrossRepository,headRepositoryOwner", program="gh")
+            pull_request = json.loads(output)
+            head_owner = ((pull_request.get("headRepositoryOwner") or {}).get("login") or "").lower()
+            if pull_request["isCrossRepository"] and (not forge or head_owner != forge["owner"].lower()):
+                args += ["--branch", f"pull/{number}"]
         _, output, _ = await self.run(*args, program="gh")
         return {"message": output.strip()}
 

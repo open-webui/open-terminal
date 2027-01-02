@@ -99,9 +99,10 @@ class GitLab:
         return await self.request("GET", f"/projects/{pipeline['project_id']}/pipelines/{pipeline['id']}/jobs", params={"per_page": 100})
 
     async def head(self, number):
-        """The merge request's branch, and the ref GitLab keeps for its head."""
+        """The branch to check the merge request out into, and the ref GitLab keeps for its head."""
         merge = await self.request("GET", f"{self.project}/merge_requests/{number}")
-        return merge["source_branch"], f"merge-requests/{number}/head"
+        branch = merge["source_branch"] if merge["source_project_id"] == merge["target_project_id"] else f"merge-requests/{number}"
+        return branch, f"merge-requests/{number}/head"
 
     @staticmethod
     def merge(merge):
