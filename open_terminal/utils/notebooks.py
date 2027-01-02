@@ -198,7 +198,7 @@ async def create_session(req: CreateSessionRequest, request: Request, fs: UserFS
                 f"HOME={fs.home}", f"USER={fs.username}", f"LOGNAME={fs.username}",
                 f"PATH={kernel_env.get('PATH', os.defpath)}", *km.format_kernel_cmd(),
             ]
-        await client.async_start_new_kernel(env=kernel_env, cwd=fs.home)
+        await client.async_start_new_kernel(env=kernel_env, cwd=os.path.dirname(path))
         await client.async_start_new_kernel_client()
     except BaseException as e:
         await _close_client(client)
