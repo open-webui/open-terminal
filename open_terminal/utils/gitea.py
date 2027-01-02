@@ -1,6 +1,7 @@
 """Pull requests and issues on Gitea and Forgejo, in the shapes `gh --json` returns."""
 
 import asyncio
+from typing import Any
 from urllib.parse import urljoin
 
 import httpx
@@ -46,7 +47,7 @@ class Gitea:
     async def __aexit__(self, *exc):
         await self.client.aclose()
 
-    async def request(self, method, path, **options):
+    async def send(self, method: str, path: str, **options: Any) -> httpx.Response:
         try:
             response = await self.client.request(method, path, **options)
         except httpx.HTTPError as exc:
@@ -59,6 +60,10 @@ class Gitea:
             if response.status_code == 401:
                 message = f"{self.host} rejected the saved token. Connect again."
             raise HTTPException(400, message or f"{self.host} returned {response.status_code}")
+        return response
+
+    async def request(self, method, path, **options):
+        response = await self.send(method, path, **options)
         if "json" in response.headers.get("content-type", ""):
             return response.json()
         return response.text
@@ -101,7 +106,6 @@ class Gitea:
             "mergeable": "MERGEABLE" if pr.get("mergeable") else "CONFLICTING",
             "labels": [{"name": label["name"]} for label in pr.get("labels") or []],
             "assignees": [user(account) for account in pr.get("assignees") or []],
-            "reviewRequests": [user(account) for account in pr.get("requested_reviewers") or []],
             "updatedAt": pr.get("updated_at"),
         }
 
@@ -150,26 +154,42 @@ class Gitea:
                  "link": status.get("target_url") or "", "bucket": CHECK_BUCKETS.get(status.get("status"), "pending")}
                 for status in statuses
             ]}
-        reviews, comments = await asyncio.gather(
-            self.request("GET", f"{self.repo}/pulls/{number}/reviews"),
+        reviews_response, comments = await asyncio.gather(
+            self.send("GET", f"{self.repo}/pulls/{number}/reviews", params={"limit": 50, "page": 1}),
             self.request("GET", f"{self.repo}/issues/{number}/comments"),
         )
+        reviews = reviews_response.json()
+        total = int(reviews_response.headers.get("x-total-count") or 0)
+        page = 2
+        while reviews and len(reviews) < total:
+            page_reviews = await self.request(
+                "GET", f"{self.repo}/pulls/{number}/reviews", params={"limit": 50, "page": page}
+            )
+            if not page_reviews:
+                break
+            reviews.extend(page_reviews)
+            page += 1
         threads = await asyncio.gather(*(
             self.request("GET", f"{self.repo}/pulls/{number}/reviews/{review['id']}/comments")
             for review in reviews if review.get("comments_count")
         ))
-        # The decision follows each reviewer's latest approval or change request.
-        latest = {}
-        for review in reviews:
-            if review.get("state") in ("APPROVED", "REQUEST_CHANGES") and review.get("user") and not review.get("dismissed"):
-                latest[review["user"]["login"]] = review["state"]
+        official_states = {
+            review.get("state") for review in reviews if review.get("official") and not review.get("dismissed")
+        }
+        review_requests = [
+            user(review.get("user")) or {"name": review["team"]["name"]}
+            for review in reviews
+            if review.get("state") == "REQUEST_REVIEW" and (review.get("user") or review.get("team"))
+        ]
         decision = (
-            "CHANGES_REQUESTED" if "REQUEST_CHANGES" in latest.values()
-            else "APPROVED" if "APPROVED" in latest.values()
-            else "REVIEW_REQUIRED" if pr.get("requested_reviewers") else ""
+            "CHANGES_REQUESTED" if "REQUEST_CHANGES" in official_states
+            else "REVIEW_REQUIRED" if "REQUEST_REVIEW" in official_states
+            else "APPROVED" if "APPROVED" in official_states
+            else "REVIEW_REQUIRED" if review_requests else ""
         )
         return {
             **self.pull(pr),
+            "reviewRequests": review_requests,
             "reviewDecision": decision,
             "comments": [self.comment(comment) for comment in comments],
             "reviews": [
