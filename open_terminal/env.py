@@ -78,6 +78,16 @@ MAX_TERMINAL_SESSIONS = os.environ.get(
 )
 MAX_TERMINAL_SESSIONS = int(MAX_TERMINAL_SESSIONS) if MAX_TERMINAL_SESSIONS != "" else None
 
+# Seconds a terminal session may stay open without a viewer attached before the
+# next create reaps it. A session whose client never attaches, or whose WebSocket
+# attach is rejected, is otherwise never reached and holds a live shell. 0 disables.
+SESSION_ATTACH_TIMEOUT = float(
+    os.environ.get(
+        "OPEN_TERMINAL_SESSION_ATTACH_TIMEOUT",
+        config.get("session_attach_timeout", "60"),
+    )
+)
+
 ENABLE_TERMINAL = os.environ.get(
     "OPEN_TERMINAL_ENABLE_TERMINAL",
     str(config.get("enable_terminal", True)),

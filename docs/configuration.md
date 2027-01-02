@@ -25,7 +25,16 @@ enable_browser = true
 enable_desktop = true
 enable_agents = true
 agents = []  # Empty allows all providers. For a subset, use ["claude-code", "codex"].
+session_attach_timeout = 60  # seconds an unattached terminal session may stay open (0 disables)
 ```
+
+A terminal session that no client ever attaches to (for example, a create whose
+WebSocket attach is rejected, or whose client goes away) holds a live shell and
+counts against `OPEN_TERMINAL_MAX_SESSIONS`. Such a session is reaped on the next
+create once `OPEN_TERMINAL_SESSION_ATTACH_TIMEOUT` seconds have passed (60 by
+default; set it to `0` to keep every session until its process exits). Sessions
+that got a viewer, or that are used through `/api/terminals/manage`, are never
+reaped this way.
 
 Browser and desktop support are enabled by default. Set `OPEN_TERMINAL_ENABLE_BROWSER=false`
 or `OPEN_TERMINAL_ENABLE_DESKTOP=false` to disable their HTTP and WebSocket endpoints
