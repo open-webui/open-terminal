@@ -640,7 +640,7 @@ class GitRepository:
         if action == "create":
             if not title.strip() or not base.strip() or not head.strip():
                 raise HTTPException(400, "Enter a title, base branch, and head branch")
-            args = ["pr", "create", "--title", title, "--body", body, "--base", base, "--head", head]
+            args = ["pr", "create", "--title", title, "--body", body, "--base", base]
             if draft:
                 args.append("--draft")
         elif number <= 0:
@@ -679,6 +679,13 @@ class GitRepository:
                 await self.run("switch", branch)
                 await self.run("merge", "--ff-only", "FETCH_HEAD")
             return {"message": ""}
+        if action == "create":
+            head = head.strip()
+            if forge and ":" not in head:
+                code, output, _ = await self.run("repo", "view", "--json", "owner", "--jq", ".owner.login", program="gh", check=False)
+                if code == 0 and (base_owner := output.strip()) and base_owner.lower() != forge["owner"].lower():
+                    head = f"{forge['owner']}:{head}"
+            args += ["--head", head]
         _, output, _ = await self.run(*args, program="gh")
         return {"message": output.strip()}
 
