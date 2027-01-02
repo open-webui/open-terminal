@@ -476,6 +476,10 @@ class GitRepository:
                     files[path]["additions"] = count
         code, remote, _ = await self.run("remote", "get-url", "origin", check=False)
         result["remote_url"] = remote.strip() if code == 0 else ""
+        if not result["upstream"] and result["remote_url"] and result["branch"] != "(detached)":
+            code, ahead, _ = await self.run("rev-list", "--count", "HEAD", "--not", "--remotes", "--", check=False)
+            if code == 0:
+                result["ahead"] = int(ahead)
         return result
 
     @staticmethod
