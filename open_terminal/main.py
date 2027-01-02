@@ -1214,10 +1214,11 @@ async def replace_file_content(http_request: Request, request: ReplaceRequest, f
         raise HTTPException(status_code=404, detail="File not found")
 
     try:
-        content = await fs.read_text(target)
+        content = (await fs.read(target)).decode()
     except OSError as e:
         raise HTTPException(status_code=400, detail=str(e))
     original = content
+    has_crlf = "\r\n" in content
 
     for chunk in request.replacements:
         if chunk.start_line or chunk.end_line:
@@ -1226,7 +1227,13 @@ async def replace_file_content(http_request: Request, request: ReplaceRequest, f
         else:
             search_region = content
 
-        count = search_region.count(chunk.target)
+        search_target = chunk.target.replace("\n", "\r\n") if has_crlf and "\r" not in chunk.target else chunk.target
+        replacement = (
+            chunk.replacement.replace("\n", "\r\n")
+            if has_crlf and "\r" not in chunk.target and "\r" not in chunk.replacement
+            else chunk.replacement
+        )
+        count = search_region.count(search_target)
         if count == 0:
             raise HTTPException(
                 status_code=400,
@@ -1239,13 +1246,13 @@ async def replace_file_content(http_request: Request, request: ReplaceRequest, f
             )
 
         if chunk.start_line or chunk.end_line:
-            new_region = search_region.replace(chunk.target, chunk.replacement)
+            new_region = search_region.replace(search_target, replacement)
             content = content[:start] + new_region + content[max(start, end):]
         else:
-            content = content.replace(chunk.target, chunk.replacement)
+            content = content.replace(search_target, replacement)
 
     try:
-        await fs.write(target, content)
+        await fs.write_bytes(target, content.encode())
     except OSError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
