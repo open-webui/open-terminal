@@ -266,17 +266,23 @@ async def browser_page(request, session_id=None):
         if chrome.detached or chrome.host.reader.done():
             raise HTTPException(409, "Chrome tab disconnected. Reopen this browser tab.")
         async with chrome.host.view_lock:
-            # Headed Chrome cannot reliably capture background pages.
-            if chrome.host.display:
-                await chrome.send("Page.bringToFront")
-                await asyncio.sleep(0.1)
+            viewer = chrome.host.viewer if chrome.host.display and chrome.host.viewer is not chrome else None
             try:
+                if viewer:
+                    await viewer.set_view_only(True)
+                # Headed Chrome cannot reliably capture background pages.
+                if chrome.host.display:
+                    await chrome.send("Page.bringToFront")
+                    await asyncio.sleep(0.1)
                 yield chrome
             finally:
-                viewer = chrome.host.viewer
-                if chrome.host.display and viewer and viewer is not chrome:
-                    with contextlib.suppress(RuntimeError):
-                        await viewer.send("Page.bringToFront")
+                if viewer:
+                    try:
+                        if chrome.host.viewer is viewer:
+                            with contextlib.suppress(RuntimeError):
+                                await viewer.send("Page.bringToFront")
+                    finally:
+                        await viewer.set_view_only(False)
 
 
 async def image(chrome):
